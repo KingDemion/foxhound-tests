@@ -2,40 +2,47 @@
 //! shader-visible view heap is smaller than the title's heap.
 //!
 //! The final host descriptor is permanently reserved as the null descriptor.
-//! The remaining slots are split into an identity range and a sparse overflow
-//! region. Runtime mirroring, GPU table publication, and fence-safe retirement
-//! are deliberately owned by the integration layer rather than this allocator.
+//! Runtime mirroring, GPU table publication, and fence-safe retirement remain
+//! responsibilities of the integration layer.
 
 use std::collections::HashMap;
 
 /// Maps title descriptor indices onto a bounded host heap.
 ///
-/// `host_count` includes the permanent null descriptor at its final index.
-/// The first `direct_limit` usable slots retain identity mapping; the remaining
-/// usable slots form a compact overflow region for higher title indices.
+/// The first `direct_limit` title slots retain identity mapping. A separately
+/// reserved physical range holds sparse overflow mappings; unmapped indices
+/// outside the identity range resolve to the permanent null descriptor.
 #[derive(Debug)]
 pub(crate) struct OverflowMap {
     direct: u32,
     null_slot: u32,
     by_title: HashMap<u32, u32>,
-    by_host: Vec<Option<u32>>,
     free: Vec<u32>,
 }
 
 impl OverflowMap {
-    /// Reserves `overflow_capacity` slots, excluding the permanent null slot.
-    pub(crate) fn new(host_count: u32, overflow_capacity: u32) -> Option<Self> {
-        if host_count < 2 || overflow_capacity == 0 || overflow_capacity >= host_count - 1 {
+    /// Reserves an explicit physical range for overflow mappings.
+    ///
+    /// `direct_limit` is the first title index not preserved by identity;
+    /// `overflow_start..overflow_start + overflow_capacity` is the physical
+    /// range reserved for sparse mappings; `null_slot` is permanently null.
+    /// Keeping the direct and overflow boundaries separate prevents consuming
+    /// dynamic descriptor slots reserved for per-draw tables.
+    pub(crate) fn new(
+        direct_limit: u32,
+        overflow_start: u32,
+        overflow_capacity: u32,
+        null_slot: u32,
+    ) -> Option<Self> {
+        let overflow_end = overflow_start.checked_add(overflow_capacity)?;
+        if direct_limit > overflow_start || overflow_capacity == 0 || overflow_end > null_slot {
             return None;
         }
-        let null_slot = host_count - 1;
-        let direct = null_slot - overflow_capacity;
-        let free = (direct..null_slot).rev().collect();
+        let free = (overflow_start..overflow_end).rev().collect();
         Some(Self {
-            direct,
+            direct: direct_limit,
             null_slot,
             by_title: HashMap::new(),
-            by_host: vec![None; null_slot as usize],
             free,
         })
     }
@@ -50,9 +57,7 @@ impl OverflowMap {
             return Some(host);
         }
         let host = self.free.pop()?;
-        debug_assert!(host >= self.direct && host < self.null_slot);
-        debug_assert!(self.by_host[host as usize].is_none());
-        self.by_host[host as usize] = Some(title);
+        debug_assert!(host < self.null_slot);
         self.by_title.insert(title, host);
         Some(host)
     }
@@ -74,7 +79,6 @@ impl OverflowMap {
         let Some(host) = self.by_title.remove(&title) else {
             return false;
         };
-        self.by_host[host as usize] = None;
         self.free.push(host);
         true
     }
@@ -109,7 +113,7 @@ mod tests {
 
     #[test]
     fn direct_slots_keep_identity_and_null_is_reserved() {
-        let mut map = OverflowMap::new(16, 4).unwrap();
+        let mut map = OverflowMap::new(11, 11, 4, 15).unwrap();
         for title in 0..11 {
             assert_eq!(map.map(title), Some(title));
         }
@@ -119,8 +123,8 @@ mod tests {
     }
 
     #[test]
-    fn overflow_slots_are_compact_stable_distinct_and_exclude_null() {
-        let mut map = OverflowMap::new(16, 4).unwrap();
+    fn overflow_slots_are_stable_distinct_and_exclude_null() {
+        let mut map = OverflowMap::new(11, 11, 4, 15).unwrap();
         let a = map.map(100).unwrap();
         let b = map.map(101).unwrap();
         assert_ne!(a, b);
@@ -135,7 +139,7 @@ mod tests {
 
     #[test]
     fn exhausted_overflow_fails_closed() {
-        let mut map = OverflowMap::new(16, 2).unwrap();
+        let mut map = OverflowMap::new(13, 13, 2, 15).unwrap();
         assert!(map.map(100).is_some());
         assert!(map.map(101).is_some());
         assert_eq!(map.map(102), None);
@@ -144,7 +148,7 @@ mod tests {
 
     #[test]
     fn released_slot_can_be_reused_without_aliasing_live_mapping() {
-        let mut map = OverflowMap::new(16, 2).unwrap();
+        let mut map = OverflowMap::new(13, 13, 2, 15).unwrap();
         let a = map.map(100).unwrap();
         let b = map.map(101).unwrap();
         assert!(map.release(100));
@@ -158,7 +162,7 @@ mod tests {
 
     #[test]
     fn gpu_table_keeps_identity_and_sends_unmapped_slots_to_null() {
-        let mut map = OverflowMap::new(16, 4).unwrap();
+        let mut map = OverflowMap::new(11, 11, 4, 15).unwrap();
         let mapped = map.map(100).unwrap();
         let table = map.table(128);
         assert_eq!(&table[..11], &(0..11).collect::<Vec<_>>());
@@ -169,12 +173,24 @@ mod tests {
     }
 
     #[test]
-    fn invalid_partitions_are_rejected() {
-        assert!(OverflowMap::new(0, 0).is_none());
-        assert!(OverflowMap::new(1, 0).is_none());
-        assert!(OverflowMap::new(8, 0).is_none());
-        assert!(OverflowMap::new(8, 7).is_none());
-        assert!(OverflowMap::new(8, 8).is_none());
-        assert!(OverflowMap::new(8, 9).is_none());
+    fn reserved_dynamic_gap_is_neither_identity_mapped_nor_allocated() {
+        let mut map = OverflowMap::new(8, 10, 2, 15).unwrap();
+        assert_eq!(map.map(7), Some(7));
+        assert_eq!(map.map(8), Some(10));
+        assert_eq!(map.map(9), Some(11));
+        assert_eq!(map.table(12)[8], 10);
+        assert_eq!(map.table(12)[9], 11);
+        assert_eq!(map.table(12)[10], 15);
+        assert_eq!(map.null_slot(), 15);
+    }
+
+    #[test]
+    fn invalid_or_overlapping_partitions_are_rejected() {
+        assert!(OverflowMap::new(0, 0, 0, 0).is_none());
+        assert!(OverflowMap::new(4, 4, 0, 7).is_none());
+        assert!(OverflowMap::new(4, 4, 4, 7).is_none());
+        assert!(OverflowMap::new(5, 4, 2, 7).is_none());
+        assert!(OverflowMap::new(4, 4, u32::MAX, u32::MAX).is_none());
+        assert!(OverflowMap::new(8, 8, 2, 15).is_some());
     }
 }

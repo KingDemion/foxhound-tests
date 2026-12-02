@@ -16,27 +16,27 @@ has already rejected a larger shader-visible heap.
 Use sparse indirection for the title's high descriptor indices:
 
 1. Keep a low range of host slots identity-mapped for the common case.
-2. Reserve part of the existing host heap's dynamic region as an overflow
-   cache. Map title indices above the identity range into these physical slots.
-   The final host slot remains permanently reserved for null and is never
-   eligible for overflow allocation.
+2. Reserve an explicit range of the existing host heap for overflow mappings.
+   Keep the identity limit, overflow range, dynamic per-draw reservation, and
+   permanent null slot as separate boundaries; the null slot is never allocated.
 3. Mirror descriptor writes, copies, and placed-heap write-watch changes into
    the mapped physical slot, not the title index.
 4. Publish a dedicated GPU-readable title-index-to-host-index buffer (kept
    separate from the existing stride/address metadata buffer). Shader heap
    handles must load this mapping before applying the host null-slot bounds
-   check. The CPU-side allocator now exposes a table-image builder that maps
-   unmapped indices to the permanent null slot.
+   check. The CPU-side allocator exposes a table-image builder that maps unmapped
+   indices and any reserved gap to the permanent null slot.
 5. Keep mappings stable while any submitted command list can reference them.
    Recycle an overflow slot only after the relevant GPU fence has completed.
 6. On cache exhaustion, fail closed to the null descriptor and count/report
    the miss; never generate an out-of-bounds descriptor access.
 
-The first implementation slice is descriptor/overflow.rs: a small, testable
-allocator for the identity range and sparse overflow region. It explicitly
-excludes the permanent null descriptor from allocatable slots. It is not yet
-connected to HostHeap::mirror, sync_heaps, descriptor-copy interception,
-shader emission, or fence retirement. Those are required before this can
+The first implementation slice is descriptor/overflow.rs: a testable allocator
+for the identity range and an explicitly reserved sparse overflow range. It
+keeps the dynamic per-draw reservation separate from overflow capacity and
+excludes the permanent null descriptor. It is not yet connected to
+HostHeap::mirror, sync_heaps, descriptor-copy interception, shader emission,
+or fence retirement. Those are required before this can
 fix the in-game symptom.
 
 ## Integration hazards
