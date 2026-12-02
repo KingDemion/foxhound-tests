@@ -893,6 +893,8 @@ void main() {
     }
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+        let has_rs = source.contains("[RootSignature(");
+        let target = if has_rs { s!("cs_5_1") } else { s!("cs_5_0") };
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: source and entry names outlive `D3DCompile`.
         unsafe {
@@ -903,7 +905,7 @@ void main() {
                 None,
                 None,
                 s!("main"),
-                s!("cs_5_1"),
+                target,
                 0,
                 0,
                 &mut code,
@@ -914,7 +916,13 @@ void main() {
                 code.GetBufferPointer().cast::<u8>(),
                 code.GetBufferSize(),
             );
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let root: ID3D12RootSignature = if has_rs {
+                device.CreateRootSignature(0, bytes)?
+            } else if source.contains("register(t1)") {
+                crate::host::card_compare_root_signature(device, 4, 2, 2)?
+            } else {
+                crate::host::card_compare_root_signature(device, 6, 1, 2)?
+            };
             let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
