@@ -79,6 +79,23 @@ heap limit, and must fail closed if the measured/selected budgets cannot fit.
 Do not silently shrink the dynamic range or assume the title's highest written
 slot is its highest shader-visible index.
 
+## Fence-retirement primitive
+
+The allocator now also has a fence-delayed retirement path: `retire_after`
+marks a title mapping with its last-use fence, and `collect(completed_fence)`
+returns its physical slot to the free pool only after that fence completes.
+Repeated retirement requests retain the greatest fence value. A lookup of a
+still-live mapping cancels its pending retirement, preserving the mapping
+rather than allowing a slot to be reassigned underneath it. The immediate
+`release` operation remains available only to callers that have already
+waited for every referencing submission.
+
+This is still an allocator-level primitive, not runtime fence integration:
+the D3D12 submission tracker must provide a fence value from the correct
+queue domain, and descriptor updates/mapping-table publication must be
+versioned or deferred so in-flight work cannot observe a rewritten physical
+slot. The current renderer does not call these methods yet.
+
 ## Draft status
 
 This PR is an intentionally incomplete prototype to review the mapping
