@@ -417,20 +417,23 @@ static FG_COLOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Frames shown for each rendered one with frame generation
 /// (`VICTORY_FRAMEGEN_FRAMES`, 2 to 6; 2 when unset): 3 to 6 are DLSS
-/// Multi Frame Generation, which RTX 50 cards offer. Asked for as frames to
-/// generate (one less), and no more than frame generation says it can (on a
-/// card or driver that reports fewer, that many).
-fn frames_to_generate(most: u32) -> u32 {
+/// Multi Frame Generation, which RTX 50 cards offer.
+pub(crate) fn framegen_frames_requested() -> u32 {
     static SHOWN: OnceLock<u32> = OnceLock::new();
-    let shown = *SHOWN.get_or_init(|| {
+    *SHOWN.get_or_init(|| {
         let shown = std::env::var("VICTORY_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2);
         if !(2..=6).contains(&shown) {
             tracing::warn!(shown, "VICTORY_FRAMEGEN_FRAMES: 2 to 6 frames shown for each rendered one; 2 is taken");
             return 2;
         }
         shown
-    });
-    (shown - 1).min(most.max(1))
+    })
+}
+
+/// Frames to ask DLSS Frame Generation to generate (one less than shown),
+/// bounded by what the card and driver report (`most`).
+fn frames_to_generate(most: u32) -> u32 {
+    (framegen_frames_requested() - 1).min(most.max(1))
 }
 
 /// Sets `marker` for `frame` on the title's thread unless it is set for that
@@ -492,7 +495,17 @@ static EVALUATED: AtomicU64 = AtomicU64::new(0);
 /// how many of them take the budget a step down (`crate::host::dlss_out_of_memory`): a
 /// second's worth at 30 fps.
 static OUT_OF_VRAM_RUN: AtomicU64 = AtomicU64::new(0);
-const OUT_OF_VRAM_RUN_STEP: u64 = 30;
+/// Consecutive `RESULT_OUT_OF_VRAM` errors before stepping the VRAM budget down
+/// (`VICTORY_DLSS_SHED_RUN`, 1..=120; 10 by default so 8 GB cards react in ~0.5–1 s).
+fn out_of_vram_run_step() -> u64 {
+    static STEP: OnceLock<u64> = OnceLock::new();
+    *STEP.get_or_init(|| {
+        std::env::var("VICTORY_DLSS_SHED_RUN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(10, |n| n.clamp(1, 120))
+    })
+}
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
 static FG_ON: AtomicU64 = AtomicU64::new(0);
@@ -1536,7 +1549,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     if code != 0 {
         // Out of the card's memory, a second's worth of upscalings in a row: the budget comes
         // down a step (and again after as many more, up to the host's most).
-        if code == abi::RESULT_OUT_OF_VRAM && (OUT_OF_VRAM_RUN.fetch_add(1, Relaxed) + 1).is_multiple_of(OUT_OF_VRAM_RUN_STEP) {
+        if code == abi::RESULT_OUT_OF_VRAM && (OUT_OF_VRAM_RUN.fetch_add(1, Relaxed) + 1).is_multiple_of(out_of_vram_run_step()) {
             crate::host::dlss_out_of_memory();
         }
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));

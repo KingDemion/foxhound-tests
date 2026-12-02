@@ -2433,7 +2433,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // foxhound #27 and #29 end in device hangs and "out of VRAM" with
             // the card 99-100 % of its budget and "room" still said. On the
             // bench (a 12 GB RTX card) frame times stayed as they were.
-            if credited && used + REAL_MARGIN > budget {
+            let margin = real_margin(budget);
+            if credited && used + margin > budget {
                 let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
                 let on = room_real();
                 if n == 1 || n.is_multiple_of(20_000) {
@@ -2441,6 +2442,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
                         times = n,
                         in_use_mb = used >> 20,
                         budget_mb = budget >> 20,
+                        margin_mb = margin >> 20,
                         free_in_blocks_mb = crate::pool::texture_room() >> 20,
                         refused = on,
                         "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
@@ -2466,6 +2468,33 @@ fn room_real() -> bool {
 /// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
 #[cfg(any(windows, test))]
 const REAL_MARGIN: u64 = 256 << 20;
+/// Larger safety margin on `<= 9 GiB` (8 GB class) cards so WDDM does not spill
+/// active resources across PCIe before eviction/backpressure settles.
+#[cfg(any(windows, test))]
+const SMALL_CARD_REAL_MARGIN: u64 = 384 << 20;
+#[cfg(any(windows, test))]
+const SMALL_CARD_BUDGET_CEILING: u64 = 9 << 30;
+
+#[cfg(any(windows, test))]
+fn real_margin_for(budget: u64) -> u64 {
+    if budget > 0 && budget <= SMALL_CARD_BUDGET_CEILING {
+        SMALL_CARD_REAL_MARGIN
+    } else {
+        REAL_MARGIN
+    }
+}
+
+#[cfg(any(windows, test))]
+fn real_margin(budget: u64) -> u64 {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_REAL_MARGIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(64, 2048) << 20)
+    });
+    asked.unwrap_or_else(|| real_margin_for(budget))
+}
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
 #[cfg(windows)]
@@ -3388,7 +3417,7 @@ fn back_room(line: u64, used: u64) -> u64 {
     line.saturating_sub(used).min(MOST)
 }
 
-/// [`back_room`] bounded by the real VRAM headroom (`budget - REAL_MARGIN - real_used`)
+/// [`back_room`] bounded by the real VRAM headroom (`budget - real_margin(budget) - real_used`)
 /// when `VICTORY_ROOM_REAL` is on, so `back_to_card` does not evict PC-heap textures
 /// while [`room`] is refusing VRAM allocations due to fragmented texture blocks.
 #[cfg(any(windows, test))]
@@ -3397,7 +3426,7 @@ fn back_room_with_real(line: u64, credited_used: u64, budget: u64, real_used: u6
     if !real {
         return room;
     }
-    let real_room = budget.saturating_sub(REAL_MARGIN).saturating_sub(real_used);
+    let real_room = budget.saturating_sub(real_margin(budget)).saturating_sub(real_used);
     room.min(real_room)
 }
 
@@ -3411,7 +3440,7 @@ fn fits_promotion(used: u64, next: u64, room: u64) -> bool {
 /// Effective `(idle_ms, most)` for [`let_go_idle`]: takes the stricter of the
 /// credited VRAM pressure (`used - free_in_blocks + kept` against `line`) and,
 /// when `real` (`VICTORY_ROOM_REAL`) is on, the adapter's real `used` against
-/// `budget - REAL_MARGIN` so fragmented free space inside texture blocks cannot
+/// `budget - real_margin(budget)` so fragmented free space inside texture blocks cannot
 /// stall eviction while real VRAM usage is at or past the budget.
 #[cfg(any(windows, test))]
 fn sweep_budget(budget: u64, used: u64, free_in_blocks: u64, kept: u64, line: u64, real: bool) -> (u64, u64) {
@@ -3420,7 +3449,7 @@ fn sweep_budget(budget: u64, used: u64, free_in_blocks: u64, kept: u64, line: u6
     if !real || budget == 0 {
         return (c_idle, c_most);
     }
-    let real_line = budget.saturating_sub(REAL_MARGIN);
+    let real_line = budget.saturating_sub(real_margin(budget));
     let (r_idle, r_most) = crate::host::vram_keep_below(budget, used, real_line);
     if r_idle < c_idle {
         (r_idle, r_most)
@@ -6516,9 +6545,15 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(back_room_with_real(line, credited, budget, real_used, false), 64 * MIB);
         // With `real`, real_used + REAL_MARGIN > budget so promotion stops.
         assert_eq!(back_room_with_real(line, credited, budget, real_used, true), 0);
-        // Partial real headroom caps promotion to what actually fits.
-        let tight_used = budget - REAL_MARGIN - 20 * MIB;
+        // Partial real headroom caps promotion to what actually fits (8 GB tier uses 384 MiB margin).
+        assert_eq!(real_margin_for(budget), SMALL_CARD_REAL_MARGIN);
+        let tight_used = budget - real_margin_for(budget) - 20 * MIB;
         assert_eq!(back_room_with_real(line, tight_used - free_in_blocks, budget, tight_used, true), 20 * MIB);
+        // 12 GB+ tier keeps the 256 MiB margin.
+        let budget_12g = 12_000 * MIB;
+        assert_eq!(real_margin_for(budget_12g), REAL_MARGIN);
+        let tight_12g = budget_12g - REAL_MARGIN - 20 * MIB;
+        assert_eq!(back_room_with_real(line_for(budget_12g), tight_12g - free_in_blocks, budget_12g, tight_12g, true), 20 * MIB);
         // Plenty of real headroom falls back to `back_room`.
         let roomy_used = budget - 1_000 * MIB;
         assert_eq!(
@@ -6545,14 +6580,18 @@ float4 lit() : SV_Target { return 1.0; }
         // Plenty of headroom: neither credited nor real triggers eviction.
         assert_eq!(sweep_budget(budget, 5_000 * MIB, free_in_blocks, 0, line, true), (600_000, u64::MAX));
 
-        // Real VRAM within REAL_MARGIN of budget while credited is well below line.
-        let at_budget = 6_750 * MIB;
-        assert_eq!(sweep_budget(budget, at_budget, free_in_blocks, 0, line, false), (600_000, u64::MAX));
-        let (idle_ms, most) = sweep_budget(budget, at_budget, free_in_blocks, 0, line, true);
+        // Real VRAM within real_margin of budget while credited is well below line.
+        let near_line = 6_550 * MIB;
+        assert_eq!(sweep_budget(budget, near_line, free_in_blocks, 0, line, false), (600_000, u64::MAX));
+        let (idle_ms, most) = sweep_budget(budget, near_line, free_in_blocks, 0, line, true);
         assert_eq!(idle_ms, 5_000);
         assert!(most > 0 && most < u64::MAX);
 
-        // Real VRAM well past budget (> real_line + 5%): aggressive 1.5 s eviction.
+        // Real VRAM very close to 100% budget (budget - 93 MiB) or over budget: aggressive 1.5 s eviction.
+        let near_cap = 6_750 * MIB;
+        let (idle_ms, most) = sweep_budget(budget, near_cap, free_in_blocks, 0, line, true);
+        assert_eq!(idle_ms, 1_500);
+        assert!(most > 0 && most < u64::MAX);
         let over_budget = 7_100 * MIB;
         let (idle_ms, most) = sweep_budget(budget, over_budget, free_in_blocks, 0, line, true);
         assert_eq!(idle_ms, 1_500);

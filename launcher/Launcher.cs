@@ -852,6 +852,19 @@ namespace Foxhound
             }
             env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            // 8 GB VRAM cards (such as RTX 5050 Laptop): apply memory-saving and hybrid-CPU defaults
+            // regardless of system RAM, while letting explicit user `extra` switches override below.
+            if (card.Gb > 0 && card.Gb <= 9.0)
+            {
+                env["VICTORY_WINDOW_KB"] = "1024";
+                env["VICTORY_WINDOW_TAILS"] = "1";
+                env["VICTORY_STREAM_BOUND"] = "1";
+                env["VICTORY_LOOSE_READ"] = "1";
+                env["VICTORY_TEXTURE_BLOCK_MB"] = "16";
+                env["VICTORY_POOL_PACK"] = "1";
+                env["VICTORY_TEXTURE_ROOM_PERCENT"] = "85";
+                env["VICTORY_PRIORITY_TIERS"] = "2,1,0";
+            }
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
