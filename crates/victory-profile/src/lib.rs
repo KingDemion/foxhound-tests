@@ -1058,4 +1058,30 @@ blake3 = "{}"
         assert!(find(Some(other.path()), &hash).is_none() || std::env::var_os("VICTORY_TITLE_PROFILE_DIR").is_some());
         assert!(find(Some(dir.path()), &hash).is_some());
     }
+
+    #[test]
+    fn status_reports_missing_and_mismatched_tables_without_refusing_profile() {
+        let (dir, _, hash, text) = setup();
+        std::fs::write(dir.path().join(FILE), &text).unwrap();
+        std::fs::remove_file(dir.path().join("blocks.bin")).unwrap();
+        match status(Some(dir.path()), &hash) {
+            Status::Incomplete(folder, why) => { assert_eq!(folder, dir.path()); assert!(why.contains("blocks.bin")); }
+            other => panic!("{other:?}"),
+        }
+        std::fs::write(dir.path().join("blocks.bin"), b"wrong bytes").unwrap();
+        match status(Some(dir.path()), &hash) {
+            Status::Incomplete(_, why) => assert!(why.contains("does not hash as the profile says")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reinstalling_from_destination_and_installing_a_folder_work() {
+        let (dir, _, hash, text) = setup();
+        std::fs::write(dir.path().join(FILE), &text).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        install_file(dir.path(), &hash, target.path()).unwrap();
+        install_file(&target.path().join(FILE), &hash, target.path()).unwrap();
+        assert_eq!(status(Some(target.path()), &hash), Status::Loaded(target.path().to_path_buf()));
+    }
 }
