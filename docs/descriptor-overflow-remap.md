@@ -52,6 +52,33 @@ fix the in-game symptom.
 - A mapping cannot be recycled merely because the title rewrote a slot. GPU
   submissions already in flight may still read the old mapping.
 
+## Host-capacity constraint confirmed in the current allocator
+
+The current `HostHeap::new` path does not leave an overflow range available:
+
+- `probe_view_limit` selects the physical host view-heap limit (for the capped
+  case, 1,000,000 descriptors, with the final slot used as null).
+- `dynamic_slots(count, null)` reserves the dynamic descriptor-table region
+  first.
+- When the title heap is larger than the remaining range, `fitted` becomes
+  `null - extra`; the host heap is then created at the fixed physical size.
+  The title-visible identity range ends immediately before the dynamic range.
+
+Consequently, choosing `overflow_start = direct_limit` would overlap live
+per-draw table capacity, while placing overflow after the dynamic range would
+run into the permanent null slot. The allocator prototype's explicit partition
+API is correct in isolation, but the runtime cannot instantiate a non-empty
+overflow partition under this existing layout without changing the capacity
+policy.
+
+That policy needs measured bounds for both (a) the title slots actually used
+by shaders, including computed-index buffer/texture accesses, and (b) peak
+simultaneous dynamic table demand. A safe implementation must reserve all
+three ranges—direct, overflow, and dynamic—plus null within the probed physical
+heap limit, and must fail closed if the measured/selected budgets cannot fit.
+Do not silently shrink the dynamic range or assume the title's highest written
+slot is its highest shader-visible index.
+
 ## Draft status
 
 This PR is an intentionally incomplete prototype to review the mapping
