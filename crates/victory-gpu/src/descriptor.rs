@@ -13,6 +13,11 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 #[cfg(windows)]
 pub(crate) mod host;
 
+/// Sparse host-slot allocator prototype. Its pure CPU tests also run on non-Windows targets.
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+mod overflow;
+
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
     /// (`crate::draw::State::heap_textures`): its waits for the locks below
