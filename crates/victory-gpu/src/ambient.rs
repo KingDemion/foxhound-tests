@@ -216,6 +216,21 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
+/// Whether the reflections' stand-in reads the depth plane of the frame's
+/// depth-stencil target where the frame's table has it, before the place the
+/// miss program names (on unless `VICTORY_AMBIENT_MISS_DEPTH=usual`).
+///
+/// In play on the Series S profile (a capture of 2026-12-01, an interior by
+/// day) the program's own place held a depth-stencil texture of the picture's
+/// size that nothing in the frame wrote: all zeros, so every point was "sky",
+/// the stand-in changed nothing, and floors, table tops and glass reflected
+/// the sky's light as a white-blue grain. The depth-stencil target's depth
+/// plane was in the same table (place 752) and held the picture's depth.
+pub(crate) fn miss_frame_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_AMBIENT_MISS_DEPTH").is_ok_and(|v| v.trim() == "usual"))
+}
+
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///
