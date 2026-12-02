@@ -12,8 +12,13 @@
 //! bake) are there at once as before; past the budget a draw or dispatch
 //! whose pipeline is not ready is dropped, as an untranslated one is.
 //!
-//! The default budget is half a second per title frame. A pass the title
-//! runs only once and whose pipeline takes longer is lost. Passes over the
+//! The default budget is 100 ms per title frame (`VICTORY_PIPELINE_WAIT_MS`).
+//! It was half a second: on an RTX 5070 the first crash or explosion of a
+//! kind held frames of 490 ms, and up to 2.5 s, while effects never seen
+//! before were made. At 100 ms those stalls went, and in 25 minutes of play
+//! fewer than one draw a frame was dropped while being made, in ten
+//! five-second windows. A pass the title runs only once and whose pipeline
+//! takes longer is lost. Passes over the
 //! screen (no vertex input, no depth) have workers and a longer budget of
 //! their own ([`screen_budget`]): the title fills its lighting tables with
 //! such draws once, at the world's first frame, and behind a world's worth of
@@ -253,7 +258,7 @@ fn wait_budget() -> Duration {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
+            .unwrap_or(100);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
