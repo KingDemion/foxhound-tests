@@ -1,0 +1,56 @@
+# Descriptor heap overflow remapping (draft)
+
+## Confirmed failure mode
+
+A run reported:
+
+    host view heap capped at 1000000; views past it read a null slot count=1245184
+
+The renderer preserves title descriptor indices in the host heap. On a host
+capped at one million descriptors, the shader translator clamps larger
+indices to the null slot. Raising the heap size is not a safe fix: the driver
+has already rejected a larger shader-visible heap.
+
+## Proposed direction
+
+Use sparse indirection for the title's high descriptor indices:
+
+1. Keep a low range of host slots identity-mapped for the common case.
+2. Reserve part of the existing host heap's dynamic region as an overflow
+   cache. Map title indices above the identity range into these physical slots.
+3. Mirror descriptor writes, copies, and placed-heap write-watch changes into
+   the mapped physical slot, not the title index.
+4. Publish a GPU-readable title-index-to-host-index table. Shader heap handles
+   must load this mapping before applying the host null-slot bounds check.
+5. Keep mappings stable while any submitted command list can reference them.
+   Recycle an overflow slot only after the relevant GPU fence has completed.
+6. On cache exhaustion, fail closed to the null descriptor and count/report
+   the miss; never generate an out-of-bounds descriptor access.
+
+The first implementation slice is descriptor/overflow.rs: a small, testable
+allocator for the identity range and sparse overflow region. It is not yet
+connected to HostHeap::mirror, sync_heaps, descriptor-copy interception,
+shader emission, or fence retirement. Those are required before this can
+fix the in-game symptom.
+
+## Integration hazards
+
+- sync_heaps currently limits changed-record mirroring to
+  min(title_count, host.count()); remapping must be applied before this cutoff.
+- heap_handle_at currently clamps indices to the null slot. It must first
+  consult the indirection table, then clamp the physical index.
+- Dynamic slots are also used for per-draw tables. Overflow capacity must be
+  budgeted against observed table demand; blindly consuming all dynamic slots
+  can replace texture corruption with dropped draws.
+- Descriptor copies and raw writes into placed heaps must update the same map.
+- A mapping cannot be recycled merely because the title rewrote a slot. GPU
+  submissions already in flight may still read the old mapping.
+
+## Draft status
+
+This PR is an intentionally incomplete prototype to review the mapping
+policy and tests before wiring it into the Windows/D3D12 renderer. It does
+not claim to fix the runtime yet. Next steps are to integrate map publication
+with the existing strides/address metadata buffer, route every mirror path
+through the allocator, add fence-safe retirement, then run Windows GPU tests
+and an A/B capture on a capped NVIDIA heap.
