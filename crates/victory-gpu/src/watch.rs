@@ -175,6 +175,22 @@ impl Journal {
             out.extend(self.written.range(first..last).map(|(&p, &w)| (p, w)));
         }
     }
+
+    fn any_written_after(&self, first: usize, last: usize, since: u64) -> bool {
+        if since == 0 {
+            return true;
+        }
+        if last.saturating_sub(first) <= 4 {
+            for page in first..last {
+                if self.written_fast.get(&page).is_some_and(|&w| w > since) {
+                    return true;
+                }
+            }
+            false
+        } else {
+            self.written.range(first..last).any(|(_, &w)| w > since)
+        }
+    }
 }
 
 fn merge_ahead(ahead: &mut Vec<(usize, usize)>) {
@@ -1064,6 +1080,84 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(now)
+}
+
+/// Single-query check for whether any page in `[start, end)` was written after
+/// `since` (or `since == 0`), returning `(now, any_written, was_guarded)`.
+///
+/// Unlike calling `writes(start, end, false)` followed by `writes(start, end, true)`,
+/// this checks `published(start, end)` before acquiring `Asking::hold` or calling
+/// `kernel_written` (`GetWriteWatch`), eliminating both the doomed kernel syscall
+/// and per-call `Vec` allocation on guarded view-memory textures.
+pub(crate) fn writes_since(start: usize, end: usize, since: u64, allow_guarded: bool) -> Option<(u64, bool, bool)> {
+    if allow_guarded && soft().is_none() {
+        materialize(start, end.saturating_sub(start));
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    {
+        let j = journal();
+        if j.ahead_contains(first, last) {
+            return Some((j.ahead_asked, j.any_written_after(first, last, since), false));
+        }
+    }
+    if allow_guarded && published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        let j = journal();
+        return Some((next_asking(), j.any_written_after(first, last, since), true));
+    }
+    let _range = Asking::hold(first, last);
+    {
+        let j = journal();
+        if j.ahead_contains(first, last) {
+            return Some((j.ahead_asked, j.any_written_after(first, last, since), false));
+        }
+    }
+    let mut guards_asked = false;
+    let refused = allow_guarded && light() && PROTECTED.any(first, last);
+    let pages = match if refused { None } else { kernel_written(first, last) } {
+        Some(pages) => pages,
+        None => {
+            guards_asked = true;
+            if !allow_guarded {
+                return None;
+            }
+            #[cfg(feature = "diagnostics")]
+            let guarding = std::time::Instant::now();
+            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                let us = guarding.elapsed().as_micros() as u64;
+                add(C::GuardUs, us);
+                if written.is_some() {
+                    add(C::Watches, 1);
+                    add(C::WatchUs, us);
+                    slow(us);
+                }
+            }
+            written?
+        }
+    };
+    if pages.is_empty() {
+        let j = journal();
+        return Some((next_asking(), j.any_written_after(first, last, since), guards_asked));
+    }
+    let (now, any_written) = {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            j.note(page, parts, now);
+        }
+        (now, j.any_written_after(first, last, since))
+    };
+    if guards_asked && light() {
+        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    }
+    Some((now, any_written, guards_asked))
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -5914,5 +6008,31 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+
+    #[test]
+    fn journal_any_written_after_matches_written_in() {
+        let mut j = super::Journal {
+            written: Default::default(),
+            written_fast: Default::default(),
+            parts: Default::default(),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        };
+        j.note(10, super::WHOLE, 5);
+        j.note(15, super::WHOLE, 8);
+        // `since == 0` always reports written (first check).
+        assert!(j.any_written_after(0, 4, 0));
+        assert!(j.any_written_after(0, 20, 0));
+        // Small range (<= 4 pages, fast-map path).
+        assert!(!j.any_written_after(10, 14, 5));
+        assert!(j.any_written_after(10, 14, 4));
+        assert!(!j.any_written_after(0, 4, 1));
+        // Larger range (> 4 pages, BTreeMap path).
+        assert!(!j.any_written_after(10, 20, 8));
+        assert!(j.any_written_after(10, 20, 7));
+        assert!(j.any_written_after(10, 20, 5));
+        assert!(!j.any_written_after(20, 30, 1));
     }
 }
