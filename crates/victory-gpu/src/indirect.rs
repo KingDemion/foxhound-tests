@@ -91,14 +91,13 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
 /// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
-    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
-}
-
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
-    vendor(device) == Some(0x1002)
+fn widest(vendor: Option<u32>) -> u32 {
+    match std::env::var("VICTORY_INDIRECT_WIDE").as_deref() {
+        Ok("0") => 65_535,
+        Ok("1") => 1 << 20,
+        _ if matches!(vendor, Some(0x1002 | 0x10de)) => 1 << 20,
+        _ => 65_535,
+    }
 }
 
 /// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA).
@@ -144,7 +143,7 @@ fn make_with(
     source: &str,
     compile: fn(&str, windows::core::PCSTR, windows::core::PCSTR) -> windows::core::Result<Vec<u8>>,
 ) -> windows::core::Result<Clamp> {
-    let source = &crate::shader_sources::indirect_clamp_source(source, widest(amd(device)), rest(), u32::from(mesh_one_dim()));
+    let source = &crate::shader_sources::indirect_clamp_source(source, widest(vendor(device)), rest(), u32::from(mesh_one_dim()));
     let code = compile(source, s!("main"), s!("cs_5_1"))?;
     // SAFETY: the program's own bytes; the root signature is inside the shader.
     unsafe {
@@ -2910,8 +2909,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         sig.unwrap()
     }
 
-    /// An AMD card runs every group of an indirect dispatch of more than
-    /// 65,535, each under its own number: the title's tile lists
+    /// An AMD or NVIDIA card runs every group of an indirect dispatch of more
+    /// than 65,535, each under its own number: the title's tile lists
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
     #[test]
     fn card_runs_wide_indirect_dispatches() {
@@ -2931,7 +2930,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        if widest(vendor(&gpu.device)) == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");

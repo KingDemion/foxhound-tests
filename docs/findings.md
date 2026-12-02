@@ -58,7 +58,7 @@ in that order of size:
 - **A rare lost write** (6 of 200 runs of a stress test): a view was mapped between our
   look at its guards and our lock, and views were opened one after another. None in 603
   runs after.
-- **Blocky patches**: indirect dispatches cut at 65,535 groups.
+- **Blocky patches**: indirect dispatches cut at 65,535 groups. On NVIDIA cards too, the cut tiles were junk blocks and a blue band along the bottom of a 2560x1440 scene (a tiled pass asked for 74,208 groups), stale until the camera moved; the wider limit fixes this on tested hardware.
 - **Square holes and dashed edges in shadows**: pixel shaders that read their quad's
   neighbours with wave reads; on AMD helper lanes take no part in them.
 - **Cube reflections too blurred, wrong materials**: DXIL's `Log` is base 2, and
