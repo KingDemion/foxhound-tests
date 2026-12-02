@@ -13,6 +13,11 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 #[cfg(windows)]
 pub(crate) mod host;
 
+/// Sparse host-slot allocator prototype for descriptor indices beyond a capped heap.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod overflow;
+
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
     /// (`crate::draw::State::heap_textures`): its waits for the locks below
