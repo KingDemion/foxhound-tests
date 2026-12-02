@@ -17,6 +17,8 @@ pub(crate) struct OverflowMap {
     direct: u32,
     null_slot: u32,
     by_title: HashMap<u32, u32>,
+    /// Highest submission fence that may still reference each retiring title slot.
+    retiring: HashMap<u32, u64>,
     free: Vec<u32>,
 }
 
@@ -43,6 +45,7 @@ impl OverflowMap {
             direct: direct_limit,
             null_slot,
             by_title: HashMap::new(),
+            retiring: HashMap::new(),
             free,
         })
     }
@@ -54,6 +57,9 @@ impl OverflowMap {
             return Some(title);
         }
         if let Some(&host) = self.by_title.get(&title) {
+            // A slot pending retirement remains stable until its last-use fence
+            // completes; a new lookup cancels retirement rather than aliasing it.
+            self.retiring.remove(&title);
             return Some(host);
         }
         let host = self.free.pop()?;
@@ -71,7 +77,44 @@ impl OverflowMap {
         }
     }
 
-    /// Releases an overflow mapping after all GPU work using it has completed.
+    /// Marks an overflow mapping for retirement after `fence` completes.
+    ///
+    /// The mapping remains live and stable until [`Self::collect`] observes
+    /// that fence as completed. Repeated retirement requests extend, never
+    /// shorten, the required fence.
+    pub(crate) fn retire_after(&mut self, title: u32, fence: u64) -> bool {
+        if title < self.direct || !self.by_title.contains_key(&title) {
+            return false;
+        }
+        self.retiring
+            .entry(title)
+            .and_modify(|pending| *pending = (*pending).max(fence))
+            .or_insert(fence);
+        true
+    }
+
+    /// Reclaims mappings whose last-use fences have completed.
+    ///
+    /// `completed_fence` must be the monotonically completed GPU fence value
+    /// for the queue(s) that can reference this heap. The caller must not mix
+    /// unrelated queue fence domains.
+    pub(crate) fn collect(&mut self, completed_fence: u64) -> usize {
+        let ready: Vec<u32> = self
+            .retiring
+            .iter()
+            .filter_map(|(&title, &fence)| (fence <= completed_fence).then_some(title))
+            .collect();
+        for title in &ready {
+            self.retiring.remove(title);
+            if let Some(host) = self.by_title.remove(title) {
+                self.free.push(host);
+            }
+        }
+        ready.len()
+    }
+
+    /// Releases an overflow mapping immediately. The caller must have already
+    /// waited for every submission that could reference it.
     pub(crate) fn release(&mut self, title: u32) -> bool {
         if title < self.direct {
             return false;
@@ -79,6 +122,7 @@ impl OverflowMap {
         let Some(host) = self.by_title.remove(&title) else {
             return false;
         };
+        self.retiring.remove(&title);
         self.free.push(host);
         true
     }
@@ -93,6 +137,10 @@ impl OverflowMap {
 
     pub(crate) fn available(&self) -> usize {
         self.free.len()
+    }
+
+    pub(crate) fn retiring(&self) -> usize {
+        self.retiring.len()
     }
 
     /// Builds the GPU-readable title-index -> host-index table image.
@@ -185,6 +233,35 @@ mod tests {
         assert_eq!(map.table(12)[9], 11);
         assert_eq!(map.table(12)[10], 15);
         assert_eq!(map.null_slot(), 15);
+    }
+
+    #[test]
+    fn retired_slots_wait_for_the_last_use_fence() {
+        let mut map = OverflowMap::new(2, 4, 2, 6).unwrap();
+        let a = map.map(100).unwrap();
+        let b = map.map(101).unwrap();
+        assert!(map.retire_after(100, 8));
+        assert!(map.retire_after(100, 12));
+        assert_eq!(map.retiring(), 1);
+        assert_eq!(map.collect(11), 0);
+        assert_eq!(map.map(100), Some(a));
+        assert_eq!(map.available(), 0);
+        assert_eq!(map.collect(12), 1);
+        assert_eq!(map.get(100), None);
+        assert_eq!(map.get(101), Some(b));
+        assert_eq!(map.available(), 1);
+        assert_eq!(map.map(102), Some(a));
+    }
+
+    #[test]
+    fn lookup_cancels_pending_retirement() {
+        let mut map = OverflowMap::new(2, 4, 1, 5).unwrap();
+        let slot = map.map(100).unwrap();
+        assert!(map.retire_after(100, 3));
+        assert_eq!(map.map(100), Some(slot));
+        assert_eq!(map.collect(3), 0);
+        assert_eq!(map.get(100), Some(slot));
+        assert_eq!(map.retiring(), 0);
     }
 
     #[test]
