@@ -144,6 +144,9 @@ mod tests {
         assert!(map.map(101).is_some());
         assert_eq!(map.map(102), None);
         assert_eq!(map.get(102), None);
+        // Exhaustion must not disturb mappings already visible to in-flight work.
+        assert_eq!(map.map(100), map.get(100));
+        assert_eq!(map.map(101), map.get(101));
     }
 
     #[test]
@@ -182,6 +185,24 @@ mod tests {
         assert_eq!(map.table(12)[9], 11);
         assert_eq!(map.table(12)[10], 15);
         assert_eq!(map.null_slot(), 15);
+    }
+
+    #[test]
+    fn identity_mapping_does_not_consume_overflow_or_release() {
+        let mut map = OverflowMap::new(2, 4, 2, 6).unwrap();
+        assert_eq!(map.map(0), Some(0));
+        assert_eq!(map.get(1), Some(1));
+        assert!(!map.release(1));
+        assert_eq!(map.available(), 2);
+    }
+
+    #[test]
+    fn overflow_range_may_end_immediately_before_null() {
+        let mut map = OverflowMap::new(2, 4, 2, 6).unwrap();
+        assert_eq!(map.map(99), Some(4));
+        assert_eq!(map.map(100), Some(5));
+        assert_eq!(map.map(101), None);
+        assert_eq!(map.null_slot(), 6);
     }
 
     #[test]
