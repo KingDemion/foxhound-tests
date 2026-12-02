@@ -640,13 +640,10 @@ namespace Foxhound
             "VICTORY_HEAP_SYNC_AT_SUBMIT=1", "VICTORY_HELPER_PRIORITY=1", "VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5",
             "VICTORY_AMBIENT_SPECULAR=1", "VICTORY_EARLY_DEPTH=1",
             "VICTORY_PIPELINE_BOOK=1",
-            // A slot written with another texture keeps showing the one it showed (any of the same dimension)
-            // until the new one is up; the texture queue taken as a snapshot; texture passes of 24 ms (and,
-            // with more than 16 GB of RAM, memory pressure by the PC's own size: below). Short drives at
-            // Recommended on a 12 GB RTX card, median / slowest tenth fps: 19.9 / 17.1 without them, 25.1 / 18.9
-            // with all four. Each is turned back in "Further switches" (KEEP_SHOWN=1, QUEUE_SNAPSHOT=0,
-            // TEXTURE_STAGE_MS=16, PRESSURE_RELATIVE=0).
-            "VICTORY_KEEP_SHOWN=2", "VICTORY_QUEUE_SNAPSHOT=1",
+            // Do not keep a previous texture bound when a slot is reassigned: long sessions can otherwise
+            // retain the wrong texture. Keep the queue snapshot optimization; the other texture/memory
+            // settings are independently configurable in "Further switches".
+            "VICTORY_KEEP_SHOWN=1", "VICTORY_QUEUE_SNAPSHOT=1",
         };
 
         // Switches that do not change a shader's translation: left out of the stamp that decides
