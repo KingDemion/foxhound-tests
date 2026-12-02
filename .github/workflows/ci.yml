@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       # The version and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install 1.98.1 --profile minimal
+      - run: rustup toolchain install 1.98.1 --profile minimal --component clippy --component rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install 1.98.1 --profile minimal
+      - run: rustup toolchain install 1.98.1 --profile minimal --component clippy --component rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Overflow allocator tests
         run: cargo test -p victory-gpu --lib descriptor::overflow::tests --locked
