@@ -20,8 +20,11 @@ Use sparse indirection for the title's high descriptor indices:
    cache. Map title indices above the identity range into these physical slots.
 3. Mirror descriptor writes, copies, and placed-heap write-watch changes into
    the mapped physical slot, not the title index.
-4. Publish a GPU-readable title-index-to-host-index table. Shader heap handles
-   must load this mapping before applying the host null-slot bounds check.
+4. Publish a dedicated GPU-readable title-index-to-host-index buffer (kept
+   separate from the existing stride/address metadata buffer). Shader heap
+   handles must load this mapping before applying the host null-slot bounds
+   check. The CPU-side allocator now exposes a table-image builder that maps
+   unmapped indices to the permanent null slot.
 5. Keep mappings stable while any submitted command list can reference them.
    Recycle an overflow slot only after the relevant GPU fence has completed.
 6. On cache exhaustion, fail closed to the null descriptor and count/report
@@ -50,7 +53,7 @@ fix the in-game symptom.
 
 This PR is an intentionally incomplete prototype to review the mapping
 policy and tests before wiring it into the Windows/D3D12 renderer. It does
-not claim to fix the runtime yet. Next steps are to integrate map publication
-with the existing strides/address metadata buffer, route every mirror path
-through the allocator, add fence-safe retirement, then run Windows GPU tests
-and an A/B capture on a capped NVIDIA heap.
+not claim to fix the runtime yet. Next steps are to add a dedicated upload/default-heap mapping resource and
+root-SRV binding, route every mirror path through the allocator, add
+fence-safe retirement, then run Windows GPU tests and an A/B capture on a
+capped NVIDIA heap.
