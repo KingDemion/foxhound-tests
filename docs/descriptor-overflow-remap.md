@@ -104,3 +104,32 @@ not claim to fix the runtime yet. Next steps are to add a dedicated upload/defau
 root-SRV binding, route every mirror path through the allocator, add
 fence-safe retirement, then run Windows GPU tests and an A/B capture on a
 capped NVIDIA heap.
+
+
+## Explicit heap budget candidate (not yet runtime-selected)
+
+For the measured capped-host case, a candidate that preserves the currently
+measured dynamic-table reservation is:
+
+| Physical range | Slots | Purpose |
+|---|---:|---|
+| 0..475,712 | 475,712 | Identity-mapped title descriptors |
+| 475,712..606,783 | 131,071 | Sparse overflow descriptors |
+| 606,783..999,999 | 393,216 | Dynamic per-draw descriptor tables |
+| 999,999 | 1 | Permanent null descriptor |
+
+The allocator now has a pure HeapLayout validator for this four-boundary
+budget. It rejects a layout if either the requested overflow or dynamic
+capacity would overlap the null descriptor. It does not choose the identity
+limit itself: that must be based on the maximum shader-visible title index,
+not merely the highest descriptor write observed. Likewise, the 393,216
+dynamic slots are a measured workload reservation, not a universal guarantee.
+
+This is a budget proof/test for the proposed layout, **not yet a change to
+HostHeap::new**. The live dynamic allocator currently assumes dynamic
+physical slots begin at HostHeap::count; inserting an overflow range requires
+updating every dynamic allocation, release, mirror, write-watch, placed-heap,
+and adaptive-split index calculation to use the new dynamic_start. Until
+those paths are converted together, changing the heap's physical boundaries
+would corrupt per-draw tables. The current runtime layout therefore remains
+unchanged.
