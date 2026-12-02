@@ -1224,6 +1224,16 @@ impl Host {
     }
 }
 
+/// The PCI vendor of the adapter the host device is made on: the card with
+/// the most memory of its own, or the one `VICTORY_ADAPTER` names
+/// (`victory_shader::emit::host::hardware_adapter`, as `Host::new` picks it;
+/// not Windows' first adapter, which may be a processor's graphics).
+pub(crate) fn default_adapter_vendor() -> Option<u32> {
+    let (adapter, ..) = victory_shader::emit::host::hardware_adapter()?;
+    // SAFETY: a plain DXGI query.
+    unsafe { adapter.GetDesc1() }.ok().map(|d| d.VendorId)
+}
+
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
