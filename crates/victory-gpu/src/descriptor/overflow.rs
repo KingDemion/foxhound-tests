@@ -2,8 +2,9 @@
 //! shader-visible view heap is smaller than the title's heap.
 //!
 //! The final host descriptor is permanently reserved as the null descriptor.
-//! Runtime mirroring, GPU table publication, and fence-safe retirement remain
-//! responsibilities of the integration layer.
+//! This module provides CPU-side allocation and fence-delayed retirement
+//! primitives; runtime mirroring, GPU table publication, and D3D12 fence
+//! integration remain responsibilities of the integration layer.
 
 use std::collections::HashMap;
 
