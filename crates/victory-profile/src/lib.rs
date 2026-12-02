@@ -651,6 +651,17 @@ impl Profile {
         }
         Ok(bytes)
     }
+
+    /// Why the table files this profile names cannot be used, in name order.
+    pub fn table_problems(&self) -> Vec<String> {
+        let mut names: Vec<&String> = self.tables.keys().collect();
+        names.sort();
+        names.into_iter().filter_map(|name| match self.table(name) {
+            Ok(_) => None,
+            Err(Refused::Table(why)) => Some(why),
+            Err(e) => Some(e.to_string()),
+        }).collect()
+    }
 }
 
 /// Where a profile for the executable hashing to `executable` is looked for,
@@ -713,6 +724,8 @@ pub fn install(profile: Option<Profile>) {
 pub enum Status {
     /// One for it, in this folder.
     Loaded(PathBuf),
+    /// One for it, but a named table file is missing or has the wrong hash.
+    Incomplete(PathBuf, String),
     /// Only one for another version of the executable (another hash), in this folder.
     OtherVersion(PathBuf),
     /// One there that could not be read or was refused otherwise: where, and why.
@@ -730,7 +743,10 @@ pub fn status(exe_dir: Option<&Path>, executable: &[u8; 32]) -> Status {
             continue;
         };
         match Profile::parse(&text, &dir, executable) {
-            Ok(_) => return Status::Loaded(dir),
+            Ok(profile) => {
+                let problems = profile.table_problems();
+                return if problems.is_empty() { Status::Loaded(dir) } else { Status::Incomplete(dir, problems.join("; ")) };
+            }
             Err(Refused::Image { .. }) => {
                 other.get_or_insert(Status::OtherVersion(dir));
             }
@@ -748,7 +764,8 @@ pub fn status(exe_dir: Option<&Path>, executable: &[u8; 32]) -> Status {
 /// table files are copied into `into` (the third of [`places`]). The folder
 /// it went to.
 pub fn install_file(chosen: &Path, executable: &[u8; 32], into: &Path) -> Result<PathBuf, Refused> {
-    let text = std::fs::read_to_string(chosen).map_err(|e| Refused::Unreadable(format!("{}: {e}", chosen.display())))?;
+    let chosen = if chosen.is_dir() { chosen.join(FILE) } else { chosen.to_path_buf() };
+    let text = std::fs::read_to_string(&chosen).map_err(|e| Refused::Unreadable(format!("{}: {e}", chosen.display())))?;
     let from = chosen.parent().unwrap_or(Path::new("."));
     let profile = Profile::parse(&text, from, executable)?;
     for name in profile.tables.keys() {
@@ -757,10 +774,21 @@ pub fn install_file(chosen: &Path, executable: &[u8; 32], into: &Path) -> Result
     std::fs::create_dir_all(into).map_err(|e| Refused::Unreadable(format!("{}: {e}", into.display())))?;
     for (path, _) in profile.tables.values() {
         let name = path.file_name().ok_or_else(|| Refused::Table(path.display().to_string()))?;
-        std::fs::copy(path, into.join(name)).map_err(|e| Refused::Table(format!("{}: {e}", path.display())))?;
+        let to = into.join(name);
+        if !same_file(path, &to) {
+            std::fs::copy(path, &to).map_err(|e| Refused::Table(format!("{}: {e}", path.display())))?;
+        }
     }
     std::fs::write(into.join(FILE), text).map_err(|e| Refused::Unreadable(format!("{}: {e}", into.display())))?;
     Ok(into.to_path_buf())
+}
+
+/// Whether two paths name the same existing file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// The run's profile, if one was found.
@@ -1029,5 +1057,31 @@ blake3 = "{}"
         // (The environment's place is not used here: only the folder given.)
         assert!(find(Some(other.path()), &hash).is_none() || std::env::var_os("VICTORY_TITLE_PROFILE_DIR").is_some());
         assert!(find(Some(dir.path()), &hash).is_some());
+    }
+
+    #[test]
+    fn status_reports_missing_and_mismatched_tables_without_refusing_profile() {
+        let (dir, _, hash, text) = setup();
+        std::fs::write(dir.path().join(FILE), &text).unwrap();
+        std::fs::remove_file(dir.path().join("blocks.bin")).unwrap();
+        match status(Some(dir.path()), &hash) {
+            Status::Incomplete(folder, why) => { assert_eq!(folder, dir.path()); assert!(why.contains("blocks.bin")); }
+            other => panic!("{other:?}"),
+        }
+        std::fs::write(dir.path().join("blocks.bin"), b"wrong bytes").unwrap();
+        match status(Some(dir.path()), &hash) {
+            Status::Incomplete(_, why) => assert!(why.contains("does not hash as the profile says")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reinstalling_from_destination_and_installing_a_folder_work() {
+        let (dir, _, hash, text) = setup();
+        std::fs::write(dir.path().join(FILE), &text).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        install_file(dir.path(), &hash, target.path()).unwrap();
+        install_file(&target.path().join(FILE), &hash, target.path()).unwrap();
+        assert_eq!(status(Some(target.path()), &hash), Status::Loaded(target.path().to_path_buf()));
     }
 }
