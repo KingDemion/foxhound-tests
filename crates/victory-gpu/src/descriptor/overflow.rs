@@ -85,6 +85,17 @@ impl OverflowMap {
     pub(crate) fn available(&self) -> usize {
         self.free.len()
     }
+
+    /// Builds the CPU image for a GPU-readable title-index -> host-index table.
+    ///
+    /// Unmapped title slots point at the caller-provided, permanently-null
+    /// host descriptor. The caller owns upload/publication and must not publish
+    /// this snapshot while mappings can be mutated concurrently.
+    pub(crate) fn table(&self, title_count: u32, null_slot: u32) -> Vec<u32> {
+        (0..title_count)
+            .map(|title| self.get(title).unwrap_or(null_slot))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -134,6 +145,18 @@ mod tests {
         assert_eq!(c, a);
         assert_eq!(map.get(101), Some(b));
         assert_ne!(b, c);
+    }
+
+    #[test]
+    fn gpu_table_keeps_identity_and_sends_unmapped_slots_to_null() {
+        let mut map = OverflowMap::new(16, 4).unwrap();
+        let mapped = map.map(100).unwrap();
+        let table = map.table(128, 15);
+        assert_eq!(&table[..12], &(0..12).collect::<Vec<_>>());
+        assert_eq!(table[12], 15);
+        assert_eq!(table[99], 15);
+        assert_eq!(table[100], mapped);
+        assert_eq!(table[101], 15);
     }
 
     #[test]
