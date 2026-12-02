@@ -71,9 +71,9 @@ $settings = @{
     VICTORY_EARLY_DEPTH = '1'
     # Pipelines the program makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
-    # A rewritten texture slot keeps what it showed until the new texture is up; the texture queue taken as a
-    # snapshot (with 24 ms passes and, below, memory pressure by the PC's size: 19.9 -> 25.1 fps median at Recommended)
-    VICTORY_KEEP_SHOWN = '2'; VICTORY_QUEUE_SNAPSHOT = '1'
+    # Do not keep a previous texture when a slot is reassigned: long sessions can otherwise retain the wrong texture.
+    # The queue snapshot is independent and remains enabled.
+    VICTORY_KEEP_SHOWN = '1'; VICTORY_QUEUE_SNAPSHOT = '1'
 }
 # More than 16 GB of RAM: memory pressure by the PC's own size (measured with 32 GB; 16 GB keeps the old rule)
 if ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB -gt 16.5) { $settings.VICTORY_PRESSURE_RELATIVE = '1' }
