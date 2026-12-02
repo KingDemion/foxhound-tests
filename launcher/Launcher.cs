@@ -745,6 +745,13 @@ namespace Foxhound
         // frame generation that needs them, frame rates above the title's own) are greyed and not passed.
         public static string ProfileState = "not-loaded";
         public static bool ProfileLoaded { get { return ProfileState.StartsWith("loaded "); } }
+        public static string ProfileDir = "";
+        public static string ProfileFolder(string state)
+        {
+            if (!state.StartsWith("loaded ")) return "";
+            int why = state.IndexOf(": ", 7, StringComparison.Ordinal);
+            return why < 0 ? state.Substring(7) : state.Substring(7, why - 7);
+        }
         public const string NeedsProfile = "needs the title profile";
 
         public static Dictionary<string, string> Environment_(Store s, Card card)
@@ -2020,8 +2027,10 @@ namespace Foxhound
         {
             profileKnown = true;
             Settings.ProfileState = answer;
+            Settings.ProfileDir = Settings.ProfileFolder(answer);
             string state = Settings.ProfileState;
-            if (state.StartsWith("loaded ")) profileBox.Text = "loaded";
+            if (state.StartsWith("loaded "))
+                profileBox.Text = Settings.ProfileDir.Length + 7 == state.Length ? "loaded" : "loaded: " + state.Substring(Settings.ProfileDir.Length + 9);
             else if (state.StartsWith("other-version ")) profileBox.Text = "for another version of the game: not loaded (" + Settings.NeedsProfile + ": 1440p, DLSS, FSR, 40/60 fps)";
             else if (state.StartsWith("refused ")) profileBox.Text = "not loaded: " + state.Substring(8);
             else profileBox.Text = "not loaded (" + Settings.NeedsProfile + ": 1440p and ultrawide output, DLSS, FSR, 40/60 fps)";
@@ -2392,8 +2401,8 @@ namespace Foxhound
                 parts.Sort(StringComparer.Ordinal);
                 // The title profile decides translations too (its key is in the shader cache's): loading one
                 // or another makes the shaders translate ahead again.
-                string profileFile = Settings.ProfileLoaded ? Path.Combine(Settings.ProfileState.Substring(7), "profile.toml") : "";
-                string profileStamp = profileFile.Length > 0 && File.Exists(profileFile) ? Settings.ProfileState + " " + File.GetLastWriteTimeUtc(profileFile).Ticks : "no-profile";
+                string profileFile = Settings.ProfileDir.Length > 0 ? Path.Combine(Settings.ProfileDir, "profile.toml") : "";
+                string profileStamp = profileFile.Length > 0 && File.Exists(profileFile) ? Settings.ProfileDir + " " + File.GetLastWriteTimeUtc(profileFile).Ticks : "no-profile";
                 string stamp = layer.Length + " " + layer.LastWriteTimeUtc.Ticks + " " + Path.GetDirectoryName(exe) + " " + profileStamp + " " + string.Join(" ", parts.ToArray());
                 string stampFile = Path.Combine(Store.Dir, "prepared.txt");
                 string before = File.Exists(stampFile) ? File.ReadAllText(stampFile) : "";
