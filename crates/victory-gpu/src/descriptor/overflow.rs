@@ -8,6 +8,51 @@
 
 use std::collections::HashMap;
 
+
+/// A complete, non-overlapping partition of a capped shader-visible view heap.
+///
+/// Physical layout is identity descriptors, sparse overflow descriptors,
+/// dynamic per-draw descriptors, then the permanent null descriptor. The
+/// caller supplies measured budgets; this type never silently reduces the
+/// dynamic-table reservation to make overflow fit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HeapLayout {
+    pub(crate) direct_limit: u32,
+    pub(crate) overflow_start: u32,
+    pub(crate) overflow_capacity: u32,
+    pub(crate) dynamic_start: u32,
+    pub(crate) dynamic_capacity: u32,
+    pub(crate) null_slot: u32,
+}
+
+impl HeapLayout {
+    /// Builds a layout ending at null_slot. Returns None if any requested
+    /// region does not fit or if the arithmetic overflows.
+    pub(crate) fn new(
+        direct_limit: u32,
+        overflow_capacity: u32,
+        dynamic_capacity: u32,
+        null_slot: u32,
+    ) -> Option<Self> {
+        if direct_limit == 0 || overflow_capacity == 0 || dynamic_capacity == 0 {
+            return None;
+        }
+        let dynamic_start = direct_limit.checked_add(overflow_capacity)?;
+        let dynamic_end = dynamic_start.checked_add(dynamic_capacity)?;
+        if dynamic_end > null_slot {
+            return None;
+        }
+        Some(Self {
+            direct_limit,
+            overflow_start: direct_limit,
+            overflow_capacity,
+            dynamic_start,
+            dynamic_capacity,
+            null_slot,
+        })
+    }
+}
+
 /// Maps title descriptor indices onto a bounded host heap.
 ///
 /// The first `direct_limit` title slots retain identity mapping. A separately
@@ -292,4 +337,26 @@ mod tests {
         assert!(OverflowMap::new(4, 4, u32::MAX, u32::MAX).is_none());
         assert!(OverflowMap::new(8, 8, 2, 15).is_some());
     }
+    #[test]
+    fn heap_layout_preserves_dynamic_budget_and_reserves_null() {
+        // Capped 1,000,000-slot host: 475,712 identity, 131,071 overflow,
+        // 393,216 dynamic, and physical slot 999,999 permanently null.
+        let layout = super::HeapLayout::new(475_712, 131_071, 393_216, 999_999).unwrap();
+        assert_eq!(layout.overflow_start, 475_712);
+        assert_eq!(layout.dynamic_start, 606_783);
+        assert_eq!(layout.dynamic_start + layout.dynamic_capacity, layout.null_slot);
+        assert_eq!(layout.null_slot, 999_999);
+    }
+
+    #[test]
+    fn heap_layout_rejects_budgets_that_would_steal_dynamic_or_null_slots() {
+        assert!(super::HeapLayout::new(475_712, 131_072, 393_216, 999_999).is_none());
+        assert!(super::HeapLayout::new(475_712, 131_071, 393_217, 999_999).is_none());
+        assert!(super::HeapLayout::new(475_712, 131_071, 393_216, 999_998).is_none());
+        assert!(super::HeapLayout::new(u32::MAX, 1, 1, u32::MAX).is_none());
+        assert!(super::HeapLayout::new(0, 1, 1, 10).is_none());
+        assert!(super::HeapLayout::new(1, 0, 1, 10).is_none());
+        assert!(super::HeapLayout::new(1, 1, 0, 10).is_none());
+    }
+
 }
