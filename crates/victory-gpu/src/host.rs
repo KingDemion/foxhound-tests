@@ -174,9 +174,12 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     }
     let step = budget / 100;
     let aim = line.saturating_sub(5 * step);
+    // Clamp the fast-eviction trigger below 100% of DXGI budget so small cards
+    // where `real_line` sits near 95–96% still wake up SHORT_MS before paging.
+    let short_at = line.saturating_add(5 * step).min(budget.saturating_sub(2 * step));
     if used < line.saturating_sub(2 * step) {
         (KEPT_MS, u64::MAX)
-    } else if used < line + 5 * step {
+    } else if used < short_at {
         (IDLE_MS, used.saturating_sub(aim))
     } else {
         (SHORT_MS, used.saturating_sub(aim))
@@ -1263,7 +1266,7 @@ fn framegen_reserve(budget: u64) -> u64 {
     if !crate::streamline::framegen_planned() {
         return 0;
     }
-    let reserve = asked.unwrap_or_else(|| framegen_reserve_of(budget));
+    let reserve = asked.unwrap_or_else(|| framegen_reserve_for(budget, crate::streamline::framegen_frames_requested()));
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if reserve != 0 && !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -1279,6 +1282,20 @@ fn framegen_reserve(budget: u64) -> u64 {
 /// [`framegen_reserve`]'s own rule for a `budget` in bytes.
 fn framegen_reserve_of(budget: u64) -> u64 {
     (budget / 16).clamp(256 << 20, 512 << 20)
+}
+
+/// Frame generation reserve scaled for 8 GB cards and RTX 50 Multi Frame Generation:
+/// cards with `<= 9 GiB` budget reserve 768 MiB base for 2x FrameGen, and any card
+/// adds 256 MiB per extra generated frame above 2x (capped at 1,280 MiB).
+fn framegen_reserve_for(budget: u64, frames: u32) -> u64 {
+    const SMALL_CARD_BUDGET: u64 = 9 << 30;
+    let extra = u64::from(frames.saturating_sub(2)) * (256 << 20);
+    let base = if budget > 0 && budget <= SMALL_CARD_BUDGET {
+        768 << 20
+    } else {
+        framegen_reserve_of(budget)
+    };
+    (base + extra).min(1280 << 20)
 }
 
 /// Bytes taken off the budget of the card's memory since DLSS ran out of it ([`dlss_out_of_memory`]).
@@ -1620,6 +1637,17 @@ mod tests {
         assert_eq!(super::framegen_reserve_of(mb(5600)), mb(350)); // 8 GB
         assert_eq!(super::framegen_reserve_of(mb(11_013)), mb(512)); // 12 GB
         assert_eq!(super::framegen_reserve_of(mb(28_400)), mb(512)); // 32 GB
+    }
+
+    #[test]
+    fn frame_generation_reserve_scales_for_8gb_and_mfg() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(super::framegen_reserve_for(mb(7142), 2), mb(768));
+        assert_eq!(super::framegen_reserve_for(mb(7142), 3), mb(1024));
+        assert_eq!(super::framegen_reserve_for(mb(7142), 4), mb(1280));
+        assert_eq!(super::framegen_reserve_for(mb(7142), 6), mb(1280));
+        assert_eq!(super::framegen_reserve_for(mb(11_013), 2), mb(512));
+        assert_eq!(super::framegen_reserve_for(mb(11_013), 4), mb(1024));
     }
 
     /// What DLSS's failures take off the budget grows in steps and stops.
@@ -15187,6 +15215,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep_below(100 * gib, 90 * gib, 93 * gib).0, 600_000);
         assert_eq!(vram_keep_below(100 * gib, 92 * gib, 93 * gib), (5_000, 4 * gib));
         assert_eq!(vram_keep_below(100 * gib, 99 * gib, 93 * gib), (1_500, 11 * gib));
+        // 8 GB card (7,142 MiB budget) with a 384 MiB real margin: fast eviction still triggers before 100%.
+        let budget_8g = 7_142u64 << 20;
+        let real_line_8g = budget_8g - (384u64 << 20);
+        assert_eq!(vram_keep_below(budget_8g, budget_8g - (100u64 << 20), real_line_8g).0, 1_500);
     }
 
     #[test]
