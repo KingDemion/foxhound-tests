@@ -303,6 +303,8 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
+    /// Native geometry output ring for the vertex being emitted.
+    geometry_values: Vec<Option<Value>>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -1724,6 +1726,14 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        let geometry_values = if let StageIo::Gs(gs) = &x.native.io {
+            s.geometry = Some(super::shader::Geometry {
+                max_vertices: gs.max_vertices,
+            });
+            vec![None; gs.vertex_stride as usize]
+        } else {
+            Vec::new()
+        };
         // The console's early depth test, where it asks for one and the
         // switch is on (`VICTORY_EARLY_DEPTH`).
         if let StageIo::Ps { db_shader_control, .. } = &x.native.io
@@ -2023,6 +2033,7 @@ impl<'a> Lower<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            geometry_values,
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
@@ -2809,6 +2820,12 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if self.s.geometry.is_some() && self.s.flags & flags::WAVE_OPS != 0 {
+            return Err(unsupported(
+                0,
+                "a wave operation in a native geometry shader",
+            ));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3027,6 +3044,10 @@ impl<'a> Lower<'a> {
 
     /// An input element's channel as declared (16-bit ones as 32-bit floats).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+        self.load_input_at(id, col, None)
+    }
+
+    fn load_input_at(&mut self, id: usize, col: u8, vertex: Option<u8>) -> Val {
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);
@@ -3045,11 +3066,15 @@ impl<'a> Lower<'a> {
             ".f32"
         };
         let entry = self.s.entry;
+        // Create the vertex index last to preserve existing shaders' constant IDs.
         let args = [
             self.s.m.i32(id as u32),
             self.s.m.i32(0),
             self.s.m.i8(col),
-            self.s.m.undef(self.s.t.i32),
+            match vertex {
+                Some(n) => self.s.m.i32(u32::from(n)),
+                None => self.s.m.undef(self.s.t.i32),
+            },
         ];
         let v = self.s.op(
             entry,
@@ -6077,6 +6102,11 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        if let Some(op) = self.x.p.geometry.as_ref().and_then(|g| g.ops.get(&offset)) {
+            return self
+                .geometry(inst, op)
+                .map_err(|why| unsupported(offset, why));
+        }
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
@@ -12971,6 +13001,108 @@ impl<'a> Lower<'a> {
             let x = self.s.m.extract(c, r, k);
             let x = self.as_int(x);
             self.write(inst, Reg::V(reg + k as u8), x, guard);
+        }
+        Ok(())
+    }
+
+    fn geometry(&mut self, inst: &Inst, op: &crate::geometry::Op) -> Result<(), Why> {
+        use crate::geometry::Op;
+        match op {
+            Op::Read { vertex, words } => {
+                let Fields::Ds {
+                    dst: Some(Operand::Vector { reg, .. }),
+                    ..
+                } = inst.fields
+                else {
+                    return Err("a geometry input destination");
+                };
+                for (k, &word) in words.iter().enumerate() {
+                    let row = u8::try_from(word / 4).map_err(|_| "a geometry input row")?;
+                    let Some((id, col)) = self.find_input(row, (word % 4) as u8) else {
+                        return Err("a geometry input the signature lacks");
+                    };
+                    let value = self.load_input_at(id, col, Some(*vertex));
+                    let dst = reg
+                        .checked_add(k as u8)
+                        .ok_or("a geometry input destination")?;
+                    self.set(inst.write(Reg::V(dst)), value);
+                }
+            }
+            Op::Write(words) => {
+                for &(word, value) in words {
+                    self.geometry_values[word as usize] = Some(value);
+                }
+            }
+            Op::Emit { cut } => {
+                let StageIo::Gs(gs) = &self.x.native.io else {
+                    return Err("geometry output metadata");
+                };
+                for id in 0..self.s.outputs.len() {
+                    let e = &self.s.outputs[id];
+                    let slot = if e.kind == 3 {
+                        0
+                    } else {
+                        let param = gs
+                            .outputs
+                            .iter()
+                            .find(|o| Some(u32::from(o.row)) == e.row)
+                            .ok_or("a geometry output the stage data lacks")?;
+                        (usize::from(param.param) + 1) * 4
+                    };
+                    let (start, cols, float) = (e.col, e.cols, e.comp == 9);
+                    for col in 0..cols {
+                        let word = slot + usize::from(start + col);
+                        let value = self
+                            .geometry_values
+                            .get(word)
+                            .copied()
+                            .flatten()
+                            .ok_or("an unwritten geometry output")?;
+                        let x = self.i32_of(value)?;
+                        let (name, x) = if float {
+                            ("storeOutput.f32", self.as_float(x))
+                        } else {
+                            ("storeOutput.i32", x)
+                        };
+                        self.s.outputs[id].usage |= 1 << col;
+                        let args = [
+                            self.s.m.i32(id as u32),
+                            self.s.m.i32(0),
+                            self.s.m.i8(col),
+                            x,
+                        ];
+                        self.s
+                            .op(self.cur, name, Attr::NoUnwind, self.s.t.void, 5, &args);
+                    }
+                }
+                self.geometry_values.fill(None);
+                let stream = self.s.m.i8(0);
+                let (name, opcode) = if *cut {
+                    ("emitThenCutStream", 99)
+                } else {
+                    ("emitStream", 97)
+                };
+                self.s.op(
+                    self.cur,
+                    name,
+                    Attr::NoUnwind,
+                    self.s.t.void,
+                    opcode,
+                    &[stream],
+                );
+            }
+            Op::Cut => {
+                let stream = self.s.m.i8(0);
+                self.s.op(
+                    self.cur,
+                    "cutStream",
+                    Attr::NoUnwind,
+                    self.s.t.void,
+                    98,
+                    &[stream],
+                );
+            }
+            Op::Done => {}
         }
         Ok(())
     }

@@ -29,6 +29,14 @@ const FIRST: u32 = 16;
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
+    if native.stage == HwStage::Gs {
+        let StageIo::Gs(io) = &native.io else {
+            return Err(ShaderError::Malformed(
+                "no usable native geometry stage data",
+            ));
+        };
+        crate::geometry::raise(&mut p, io)?;
+    }
     Ok(p)
 }
 

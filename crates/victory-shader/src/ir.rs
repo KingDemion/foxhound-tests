@@ -54,6 +54,8 @@ pub struct Program {
     /// hardware or a called fetch routine set up (user SGPRs, system values,
     /// vertex inputs).
     pub inputs: Vec<(Reg, Value)>,
+    /// Raised fixed-function I/O of a geometry program.
+    pub(crate) geometry: Option<crate::geometry::Ring>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -685,6 +687,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
         vgprs,
         blocks,
         inputs,
+        geometry: None,
     }
 }
 

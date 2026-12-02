@@ -385,6 +385,22 @@ impl Host {
         Ok((root, pso))
     }
 
+    /// A graphics pipeline with the geometry stage's resource bindings.
+    pub fn geometry_pipeline(
+        &self,
+        vs: &HostShader,
+        gs: &HostShader,
+        ps: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let root = self.root_signature_for(&[
+            (vs, D3D12_SHADER_VISIBILITY_VERTEX),
+            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
+            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
+        ])?;
+        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
+        Ok((root, pso))
+    }
+
     /// A graphics pipeline with the given root signature; vertex inputs
     /// packed in register order.
     pub fn pipeline_with(
@@ -396,8 +412,7 @@ impl Host {
         self.pipeline_with_gs(root, vs, None, ps)
     }
 
-    /// As [`Host::pipeline_with`], with a geometry shader between the two
-    /// (the rectangle stage, `rect_list_gs`).
+    /// As [`Host::pipeline_with`], with an optional geometry shader.
     pub fn pipeline_with_gs(
         &self,
         root: &ID3D12RootSignature,
@@ -478,7 +493,7 @@ impl Host {
         }
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
-        pso.map_err(err)
+        pso.map_err(|e| self.explained(e))
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh

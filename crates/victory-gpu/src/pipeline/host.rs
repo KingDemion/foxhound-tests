@@ -383,7 +383,7 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
-    /// Vertex, then pixel stage, or the compute stage.
+    /// Vertex or mesh, then optional native geometry and pixel stages, or compute.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
@@ -411,9 +411,22 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+fn graphics_library_name(
+    root: &[u8],
+    [vs, ps]: [&[u8]; 2],
+    native_gs: Option<&[u8]>,
+    rectangle: Option<&[u8]>,
+    state: &str,
+) -> String {
+    match (native_gs, rectangle) {
+        (Some(gs), _) => super::library::name("graphics geometry", root, &[vs, ps, gs], state),
+        (None, Some(gs)) => super::library::name("graphics rectangles", root, &[vs, ps, gs], state),
+        (None, None) => super::library::name("graphics", root, &[vs, ps], state),
+    }
+}
+
 impl HostPipeline {
-    /// A host pipeline for vertex and pixel shaders with the graphics
-    /// state `g`, or for one compute shader.
+    /// A host graphics pipeline with state `g`, or one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
@@ -426,14 +439,23 @@ impl HostPipeline {
         if compute.is_none()
             && shaders
                 .iter()
-                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+                .any(|s| !matches!(s.stage, "vertex" | "geometry" | "pixel" | "mesh"))
         {
             return refuse(
-                "only vertex, mesh, pixel and compute stages are translated",
+                "only vertex, geometry, mesh, pixel and compute stages are translated",
                 shaders,
             );
         }
         let mesh = find("mesh");
+        let geometry = find("geometry");
+        if mesh.is_some() && geometry.is_some() {
+            return refuse("a mesh pipeline with a geometry stage", shaders);
+        }
+        if geometry.is_some()
+            && g.is_some_and(|g| g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+        {
+            return refuse("native geometry needs triangle input topology", shaders);
+        }
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
@@ -443,6 +465,7 @@ impl HostPipeline {
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
+            stages.extend(geometry.map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
@@ -596,6 +619,10 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                #[cfg(test)]
+                if geometry.is_some() {
+                    eprintln!("native geometry host diagnostic: {e}, debug layer: {:?}", host.log_messages());
+                }
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
                 return None;
             }
@@ -606,12 +633,13 @@ impl HostPipeline {
         let dxil = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice())
         };
-        let code = |i| {
-            dxil(i).map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
+        let code_for = |bytes: Option<&[u8]>| {
+            bytes.map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             })
         };
+        let code = |i| code_for(dxil(i));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -708,11 +736,15 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
+        let dxil_for = |stage| {
+            find(stage)
+                .and_then(|s| s.translated())
+                .map(|t| t.host.dxil.as_slice())
+        };
+        let (vs, ps, native_gs) = (dxil(0)?, dxil_for("pixel"), dxil_for("geometry"));
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+        if geometry.is_none() && g.topology.0 == RECTANGLES {
+            match victory_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -720,14 +752,9 @@ impl HostPipeline {
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: gs.as_ptr().cast(),
-                    BytecodeLength: gs.len(),
-                }
-            }),
+            VS: code_for(Some(vs)),
+            PS: code_for(ps),
+            GS: code_for(native_gs.or(rect_gs.as_deref())),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
@@ -749,21 +776,10 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own in the
-        // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::library::name(
-                "graphics rectangles",
-                &root_blob,
-                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default(), gs],
-                &state,
-            ),
-            None => super::library::name(
-                "graphics",
-                &root_blob,
-                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default()],
-                &state,
-            ),
+        // Give native geometry its own library key, preserving existing keys.
+        let ps = ps.unwrap_or_default();
+        let name = |rectangle: Option<&[u8]>| {
+            graphics_library_name(&root_blob, [vs, ps], native_gs, rectangle, &state)
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -777,7 +793,7 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(rect_gs.as_deref()));
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -789,6 +805,13 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                #[cfg(test)]
+                if geometry.is_some() {
+                    eprintln!(
+                        "native geometry host diagnostic: {e}, debug layer: {:?}",
+                        host.log_messages()
+                    );
+                }
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
                 return None;
@@ -1142,6 +1165,134 @@ mod tests {
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
+        );
+    }
+
+    #[test]
+    fn native_geometry_pipeline_binds_its_shader_and_stage_constants() {
+        use std::sync::OnceLock;
+        use victory_shader::emit::{HostShader, UserData};
+        use victory_shader::{HwStage, RootType};
+
+        let (Some(_), Some(dxc)) = (host(), dxc()) else {
+            eprintln!("no host GPU or PC dxc.exe; skipped");
+            return;
+        };
+        const VS: &str = "cbuffer Data : register(b0) { float4 shift; }
+            ByteAddressBuffer source : register(t0, space1);
+            float4 main(uint id : SV_VertexID) : SV_Position {
+                return float4(float(id), 0, 0.5, 1) + shift + asfloat(source.Load4(0));
+            }";
+        const GS: &str = "cbuffer Data : register(b0) { float4 color; }
+            ByteAddressBuffer source : register(t0, space1);
+            struct Output { float4 position : SV_Position; float4 color : TEXCOORD0; };
+            [maxvertexcount(3)]
+            void main(triangle float4 positions[3] : SV_Position,
+                      inout TriangleStream<Output> stream) {
+                float4 value_from_resource = asfloat(source.Load4(0));
+                for (uint i = 0; i < 3; ++i) {
+                    Output value;
+                    value.position = positions[i];
+                    value.color = color + value_from_resource;
+                    stream.Append(value);
+                }
+            }";
+        const PS: &str = "cbuffer Data : register(b0) { float4 tint; }
+            ByteAddressBuffer source : register(t0, space1);
+            float4 main(float4 position : SV_Position, float4 color : TEXCOORD0) : SV_Target {
+                return color + tint * position.w + asfloat(source.Load4(0));
+            }";
+        let dir = tempfile::tempdir().unwrap();
+        let shader = |label: &'static str, stage, source, profile| {
+            Arc::new(Shader {
+                stage: label,
+                hash: label.into(),
+                container: Vec::new(),
+                ambient: None,
+                translated: OnceLock::from(Some(Translated {
+                    host: HostShader {
+                        stage,
+                        dxil: compile(&dxc, dir.path(), source, profile),
+                        // Each stage uses b0. A missing stage or overlapping visibility
+                        // fails PSO creation. TEXCOORD0 also requires the GS bytecode.
+                        user_data: vec![UserData {
+                            index: 0,
+                            slot: 0,
+                            root: RootType::Constants,
+                            dword: 0,
+                        }],
+                        samplers: Vec::new(),
+                        static_samplers: Vec::new(),
+                        root_cbvs: Vec::new(),
+                        root_srvs: vec![0],
+                        root_uavs: Vec::new(),
+                        root_indexed_views: Vec::new(),
+                    },
+                    threads: None,
+                    used: Vec::new(),
+                    tables: crate::draw::TablePlan::new(&[], &[]),
+                    stores: false,
+                    stores_by_address: false,
+                    picks: Default::default(),
+                })),
+            })
+        };
+        let shaders = [
+            shader("vertex", HwStage::Vs, VS, "vs_6_0"),
+            shader("geometry", HwStage::Gs, GS, "gs_6_0"),
+            shader("pixel", HwStage::Ps, PS, "ps_6_0"),
+        ];
+        let mut state = GraphicsState {
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            targets: targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]),
+            ..GraphicsState::default()
+        };
+        state.depth.DepthEnable = false.into();
+
+        let pipeline = HostPipeline::new(&shaders, Some(&state)).expect("native GS pipeline");
+        let bindings: Vec<_> = pipeline
+            .stages
+            .iter()
+            .map(|stage| {
+                (
+                    stage.shader.stage,
+                    stage.user_data,
+                    stage.root_srvs.as_slice(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            bindings,
+            [
+                ("vertex", Some((0, 4)), &[(0, 1)][..]),
+                ("geometry", Some((2, 4)), &[(0, 3)][..]),
+                ("pixel", Some((4, 4)), &[(0, 5)][..])
+            ]
+        );
+        assert!(!pipeline.rects);
+    }
+
+    #[test]
+    fn native_geometry_keeps_plain_and_rectangle_pipeline_keys() {
+        use super::super::library::name;
+
+        let (root, vs, ps, gs, state) = (
+            b"root".as_slice(),
+            b"vs".as_slice(),
+            b"ps".as_slice(),
+            b"gs".as_slice(),
+            "state",
+        );
+        let plain = graphics_library_name(root, [vs, ps], None, None, state);
+        assert_eq!(plain, name("graphics", root, &[vs, ps], state));
+        let rectangles = graphics_library_name(root, [vs, ps], None, Some(gs), state);
+        assert_eq!(
+            rectangles,
+            name("graphics rectangles", root, &[vs, ps, gs], state)
+        );
+        assert_ne!(
+            graphics_library_name(root, [vs, ps], Some(gs), None, state),
+            rectangles
         );
     }
 

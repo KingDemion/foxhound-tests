@@ -57,11 +57,13 @@
 //!     E+0x448 u16 thread-group size in lanes, u16 maximum vertices,
 //!             u16 maximum primitives, u8 user SGPRs, u8 output topology
 //!             (2 triangles); code follows at E+0x45c
+//! GS  E+0x150 outputs as VS, E+0x210 count; E+0x280 instance count,
+//!             E+0x284 maximum vertices, E+0x28c output vertex stride (dwords)
 //! record +0x4c u32 LDS bytes (`lds_byte_size`; mesh programs read it here)
 //! ```
 //!
 //! Rows are registers of the container's signature parts (`ISG1`, `OSG1`).
-//! Merged stages keep their stage data in another layout (not read).
+//! The other merged stages keep their stage data in another layout.
 //!
 //! Other kinds seen: 0x07 program header + bitcode (or a stub when stripped),
 //! 0x0a `xbop` (compiler options), 0x0e a table not decoded yet, 0x10 and
@@ -115,6 +117,11 @@ const VS_INPUTS: usize = 0x24;
 const VS_INPUT_COUNT: usize = 0xc4;
 const VS_OUTPUTS: usize = 0xc8;
 const VS_OUTPUT_COUNT: usize = 0x188;
+const GS_OUTPUTS: usize = 0x150;
+const GS_OUTPUT_COUNT: usize = 0x210;
+const GS_INSTANCES: usize = 0x280;
+const GS_MAX_VERTICES: usize = 0x284;
+const GS_VERTEX_STRIDE: usize = 0x28c;
 const CS_RSRC2: usize = 0x24;
 const CS_THREADS: usize = 0x28;
 const RECORD_LDS: usize = 0x4c;
@@ -280,6 +287,16 @@ pub enum StageIo {
     },
     Cs(ComputeIo),
     Ms(MeshIo),
+    Gs(GeometryIo),
+}
+
+/// Output layout of a native geometry program's on-chip ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeometryIo {
+    pub outputs: Vec<VsOutput>,
+    pub instances: u32,
+    pub max_vertices: u32,
+    pub vertex_stride: u32,
 }
 
 /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
@@ -664,7 +681,8 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         }
         let record =
             bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
-        let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
+        let code_at = u64_at(record, 0)?;
+        let code = bytes(payload, code_at, u64_at(record, 8)?)
             .ok_or(Malformed("native code out of bounds"))?;
         let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
         if vgprs > 256 {
@@ -726,6 +744,19 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 ],
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
+            // A mixed FSSM can contain a GS whose I/O metadata is absent;
+            // preserve the other stages and reject the GS if it is selected.
+            HwStage::Gs => payload
+                .get((start + RECORD_SIZE) as usize..code_at as usize)
+                .and_then(|data| {
+                    Some(GeometryIo {
+                        outputs: param_outputs(data, GS_OUTPUTS, GS_OUTPUT_COUNT).ok()?,
+                        instances: u32_at(data, GS_INSTANCES).ok()?,
+                        max_vertices: u32_at(data, GS_MAX_VERTICES).ok()?,
+                        vertex_stride: u32_at(data, GS_VERTEX_STRIDE).ok()?,
+                    })
+                })
+                .map_or(StageIo::None, StageIo::Gs),
             _ => StageIo::None,
         };
         out.push(NativeProgram {
@@ -800,7 +831,11 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
 }
 
 fn vs_outputs(data: &[u8]) -> Result<Vec<VsOutput>, ShaderError> {
-    Ok(semantics(data, VS_OUTPUTS, 6, VS_OUTPUT_COUNT)?
+    param_outputs(data, VS_OUTPUTS, VS_OUTPUT_COUNT)
+}
+
+fn param_outputs(data: &[u8], at: usize, count_at: usize) -> Result<Vec<VsOutput>, ShaderError> {
+    Ok(semantics(data, at, 6, count_at)?
         .as_chunks::<6>()
         .0
         .iter()
@@ -859,7 +894,7 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -948,6 +983,50 @@ mod tests {
             out.extend_from_slice(blob);
         }
         out
+    }
+
+    pub(crate) fn synthetic_geometry(words: &[u32]) -> Vec<u8> {
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut blob = fssm(&[
+            (HwStage::Gs, &code),
+            (HwStage::Vs, &0xBF81_0000u32.to_le_bytes()),
+        ]);
+        let at = stage_data_at(&blob, HwStage::Gs);
+        // TEXCOORD0 is parameter 0, in signature row 1. Each vertex
+        // occupies two float4s in the output ring.
+        blob[at + 0x150..at + 0x156].copy_from_slice(&[6, 1, 0, 0, 0, 0]);
+        for (offset, value) in [(0x210, 1u32), (0x280, 1), (0x284, 3), (0x28c, 8)] {
+            blob[at + offset..at + offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut data = part(&[(KIND_NATIVE, &xbch(&blob))]);
+        data[..4].copy_from_slice(&0x0002_0066u32.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn malformed_geometry_metadata_does_not_hide_vertex_or_pixel_programs() {
+        let end = 0xBF81_0000u32.to_le_bytes();
+        let mut blob = fssm(&[
+            (HwStage::Gs, &end),
+            (HwStage::Vs, &end),
+            (HwStage::Ps, &end),
+        ]);
+        let count = stage_data_at(&blob, HwStage::Gs) + GS_OUTPUT_COUNT;
+        blob[count..count + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let data = part(&[(KIND_NATIVE, &xbch(&blob))]);
+        let programs =
+            native_programs(&data).expect("the malformed GS does not affect the other stages");
+        let stage = |wanted| programs.iter().find(|p| p.stage == wanted).unwrap();
+        let (gs, vs, ps) = (stage(HwStage::Gs), stage(HwStage::Vs), stage(HwStage::Ps));
+        assert!(matches!(gs.io, StageIo::None));
+        assert!(matches!(vs.io, StageIo::Vs { .. }));
+        assert!(matches!(ps.io, StageIo::Ps { .. }));
+        assert!(crate::spill::build(vs).is_ok());
+        assert!(crate::spill::build(ps).is_ok());
+        assert!(matches!(
+            crate::spill::build(gs),
+            Err(Malformed("no usable native geometry stage data"))
+        ));
     }
 
     #[test]

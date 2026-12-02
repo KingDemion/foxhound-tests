@@ -227,6 +227,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             }
             (loaded, &[][..], &outputs[..])
         }
+        (StageIo::Gs(_), HwStage::Gs) if p.geometry.is_some() => (vec![], &[][..], &[][..]),
         // Compute: thread ids in v0-v2, group ids and the group info in the
         // SGPRs after the user data.
         (StageIo::Cs(cs), HwStage::Cs) => {

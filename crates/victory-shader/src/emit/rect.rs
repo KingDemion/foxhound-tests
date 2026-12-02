@@ -422,6 +422,146 @@ mod tests {
         )
     }
 
+    #[test]
+    #[cfg(windows)]
+    fn native_geometry_reads_each_vertex_and_emits_a_triangle() {
+        use super::super::container;
+        use super::super::host::{Draw, Host};
+
+        let (vs, ps) = pass_through();
+        let vs_container = Container::parse(&vs.dxil).unwrap();
+        let sig = vs_container.part(FourCC::OSG1).unwrap().data;
+        let mut words = vec![
+            0x9404_FF03,
+            0x0008_0008, // s_bfe_i32 s4, s3, 0x80008
+            0x92FE_8004, // s_bfm_b64 exec, s4, 0
+            0xBF06_C004, // s_cmp_eq_u32 s4, 64
+            0x85FE_7EC1, // s_cselect_b64 exec, -1, exec
+            0x8709_FF09,
+            0xFF, // s_and_b32 s9, s9, 0xff
+            0xF400_0104,
+            0xFA00_00B8, // s_load_dword s4, s[8:9], 0xb8
+            0x8F04_8804, // s_lshl_b32 s4, s4, 8
+            0x8104_0204, // s_add_i32 s4, s4, s2
+            0xD765_0007,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v7, -1, 0
+            0xD766_0007,
+            0x0002_0EC1, // v_mbcnt_hi_u32_b32 v7, -1, v7
+            0xD543_0007,
+            0x0012_0EFF,
+            96, // v_mad_u32_u24 v7, 96, v7, s4
+        ];
+        for (vertex, (packed, shift)) in [(0u32, 0u32), (0, 16), (1, 0)].into_iter().enumerate() {
+            // Isolate the packed dword offset for this vertex, then
+            // turn it into a byte address for DS.
+            words.extend([
+                0x2C10_0080 | packed << 9 | shift, // v_lshrrev_b32 v8, shift, packed
+                0x3610_10FF,
+                0xFFFF,      // v_and_b32 v8, 0xffff, v8
+                0x3410_1082, // v_lshlrev_b32 v8, 2, v8
+            ]);
+            for pair in (0..8u32).step_by(2) {
+                words.extend([
+                    0xD8DC_0000 | ((pair + 1) << 8) | pair,
+                    0x0900_0008, // ds_read2_b32 v[9:10], v8
+                ]);
+                if pair == 2 {
+                    // Clear the low half of position.w. Its high half
+                    // must still hold the bits of 1.0 from the ring read.
+                    words.push(0x7E14_1480); // v_cvt_f16_f32 v10, 0
+                }
+                words.extend([
+                    0xD838_0000
+                        | ((vertex as u32 * 8 + pair + 1) << 8)
+                        | (vertex as u32 * 8 + pair),
+                    0x000A_0907, // ds_write2_b32 v7, v9, v10
+                ]);
+            }
+            words.push(0xBF90_0022); // emit stream 0
+        }
+        words.extend([0xBF90_0012, 0xBF90_0003, 0xBF81_0000]); // cut, done, end
+        let native = crate::native::tests::synthetic_geometry(&words);
+        let mut runtime = [0u8; 32];
+        runtime[0..4].copy_from_slice(&28u32.to_le_bytes());
+        runtime[4..17].copy_from_slice(&[3, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 1]);
+        runtime[28..32].copy_from_slice(&[2, 0, 3, 0]);
+        let source = container::build(&[
+            (b"DXIL", &native),
+            (b"ISG1", sig),
+            (b"OSG1", sig),
+            (b"PSV0", &runtime),
+        ]);
+        let gs = super::super::translate(&source).unwrap();
+        assert_eq!(gs.stage, crate::HwStage::Gs);
+        let program = crate::native_programs(&native)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.stage == crate::HwStage::Gs)
+            .unwrap();
+        let program = crate::spill::build(&program).unwrap();
+        use crate::geometry::Op;
+        let ops = &program.geometry.as_ref().unwrap().ops;
+        let reads: Vec<_> = ops
+            .values()
+            .filter_map(|op| match op {
+                Op::Read { vertex, words } => Some((*vertex, words.as_slice())),
+                _ => None,
+            })
+            .collect();
+        for (vertex, group) in reads.chunks_exact(4).enumerate() {
+            for (pair, &(input, words)) in group.iter().enumerate() {
+                assert_eq!(input, vertex as u8);
+                assert_eq!(words, [2 * pair as u32, 2 * pair as u32 + 1]);
+            }
+        }
+        assert_eq!(reads.len(), 12);
+        assert_eq!(
+            ops.values()
+                .filter(|op| matches!(op, Op::Emit { .. }))
+                .count(),
+            3
+        );
+        assert!(matches!(ops.values().rev().nth(1), Some(Op::Cut)));
+        let partial_writes = program.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| i.name() == "v_cvt_f16_f32" && i.read(crate::ir::Reg::V(10)).is_some())
+            .count();
+        assert_eq!(partial_writes, 3);
+        if let Ok(mut validator) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            validator.validate(&mut gs.dxil.clone()).unwrap();
+        }
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 device; skipped draw");
+            return;
+        };
+        let (root, geometry) = host.geometry_pipeline(&vs, &gs, &ps).unwrap();
+        let plain = host.pipeline_with(&root, &vs.dxil, &ps.dxil).unwrap();
+        let vertices = [
+            -1.0, 1.0, 0.5, 1.0, 1.0, 0.0, 0.0, 1.0, -1.0, -1.0, 0.5, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0,
+            1.0, 0.5, 1.0, 0.0, 0.0, 1.0, 1.0,
+        ];
+        let draw = Draw {
+            roots: Vec::new(),
+            textures: &[],
+            samplers: &[],
+            vertices: &vertices,
+            stride: 32,
+            size: (8, 8),
+            mesh_groups: 0,
+        };
+        let expected = host.draw(&root, &plain, &draw).unwrap();
+        assert!(
+            expected
+                .iter()
+                .any(|p| p[0] > 0.0 && p[1] > 0.0 && p[2] > 0.0)
+        );
+        let actual = host.draw(&root, &geometry, &draw).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     /// Three corners of the whole target, the corner between the other two
     /// first (as the tiled lighting sends its tiles), second (as
     /// full-screen rectangles come) or third: with the stage every texel

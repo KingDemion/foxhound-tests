@@ -509,7 +509,7 @@ pub struct UserData {
     pub dword: u32,
 }
 
-/// Translates the vertex, pixel, compute or mesh program of a console
+/// Translates the vertex, geometry, pixel, compute or mesh program of a console
 /// shader container.
 ///
 /// A program refused because the first half of an interpolation is read as
@@ -536,17 +536,28 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    // The program version names the stage even when the bitcode is stripped.
+    let geometry = crate::dxbc::u32_at(dxil.data, 0).is_ok_and(|version| version >> 16 == 2);
     let mut native = crate::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
+        .filter(|p| {
+            if geometry {
+                p.stage == HwStage::Gs
+            } else {
+                matches!(
+                    p.stage,
+                    HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
+                )
+            }
         })
+        .min_by_key(|p| p.stage == HwStage::Gs)
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: if geometry {
+                "a geometry container without a native geometry program"
+            } else {
+                "a container without a vertex, pixel, compute or mesh program"
+            },
         })?;
     // The water's tile lists, a slot per lane on hosts of 32-lane waves ([`water_tile_append`]).
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
@@ -1065,6 +1076,60 @@ fn emit_program_plain(
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
+    if let crate::native::StageIo::Gs(gs) = &native.io {
+        use crate::dxbc::u32_at;
+        if p.geometry.is_none() {
+            return Err(ShaderError::Malformed("geometry ring I/O was not raised"));
+        }
+        let data = c
+            .part(FourCC::PSV0)
+            .ok_or(ShaderError::Malformed("no geometry PSV0"))?
+            .data;
+        let size = u32_at(data, 0)? as usize;
+        let info = data
+            .get(4..)
+            .and_then(|d| d.get(..size))
+            .ok_or(ShaderError::Malformed("truncated geometry PSV0"))?;
+        if info.len() < 28
+            || u32_at(info, 0)? != 3
+            || u32_at(info, 4)? != 5
+            || u32_at(info, 8)? != 1
+            || info[24] != 2
+        {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "native geometry primitive or stream settings",
+            });
+        }
+        if u32::from(u16::from_le_bytes([info[26], info[27]])) != gs.max_vertices {
+            return Err(ShaderError::Malformed("geometry vertex limits disagree"));
+        }
+        let components: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
+        if components * gs.max_vertices > 1024
+            || inputs.iter().chain(&outputs).any(|e| {
+                !matches!(e.kind, 0 | 3)
+                    || e.half
+                    || e.row.is_none_or(|r| r >= 32)
+                    || e.col + e.cols > 4
+            })
+            || gs
+                .outputs
+                .iter()
+                .any(|o| o.fp16 || o.pack2 || o.usage != crate::native::Usage::Generic)
+        {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "a native geometry signature",
+            });
+        }
+        for e in &mut inputs {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                (0, 9) => 2,
+                _ => 1,
+            };
+        }
+    }
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
