@@ -13,8 +13,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 #[cfg(windows)]
 pub(crate) mod host;
 
-/// Sparse host-slot allocator prototype for descriptor indices beyond a capped heap.
-#[cfg(windows)]
+/// Sparse host-slot allocator prototype. Its pure CPU tests also run on non-Windows targets.
+#[cfg(any(windows, test))]
 #[allow(dead_code)]
 mod overflow;
 
