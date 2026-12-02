@@ -2763,12 +2763,20 @@ pub(crate) fn probe_view_limit() {
             victory_shader::emit::set_raw_views(RAW_TWINS);
         }
         // (The twins lie past the null slot.)
+        // Probe intermediate sizes too. Some drivers reject the 2^21
+        // heap but can still fit a title heap larger than the portable
+        // 1,000,000-descriptor fallback. In particular, 1,750,000 leaves
+        // room for the title's 1,245,184 descriptors and the 393,216
+        // dynamic descriptors used by the capped-heap workload.
+        const VIEW_HEAP_CANDIDATES: [u32; 3] =
+            [UNCAPPED_VIEWS, 1_750_000, 1_500_000];
         let views = if twins {
             RAW_TWINS
-        } else if fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
         } else {
-            PORTABLE_VIEWS
+            VIEW_HEAP_CANDIDATES
+                .into_iter()
+                .find(|&count| fits(count))
+                .unwrap_or(PORTABLE_VIEWS)
         };
         tracing::info!(
             views,
