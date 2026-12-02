@@ -2,8 +2,8 @@
 //! cannot execute. Each of them stops the title with STATUS_ILLEGAL_INSTRUCTION; the vectored
 //! handler passes that fault to [`emulate`], which does the instruction's work on the saved
 //! context and resumes after it, and, where it can, rewrites the busiest ones in place (CLWB,
-//! MONITORX and MWAITX, the `clzero` zeroing loops, which run from a title's first frames) so
-//! that they stop faulting.
+//! MONITORX and MWAITX, the `clzero` zeroing loops, and immediate-form SSE4a `extrq`/`insertq`,
+//! which run from a title's first frames) so that they stop faulting.
 //!
 //! The decoder (`console_insn_decode.rs`) and [`emulate`] are written for this project from AMD's
 //! and Intel's manuals and Microsoft's documented CONTEXT layout.
@@ -142,8 +142,9 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
-static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// Room for [`clzero_stub`]s and [`sse4a_stub`]s near the title's code: each pool's base and
+/// bytes used. Multiple pools are kept when patched sites lie more than 2 GiB apart.
+static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
@@ -157,6 +158,31 @@ pub(crate) fn near(at: usize) -> Option<usize> {
     })
 }
 
+/// Reserves room for a stub reachable by `jmp rel32` from `at`, builds it with `make(stub)`,
+/// copies it into executable memory, and returns the `jmp rel32` to write at `at`.
+fn write_stub(at: usize, make: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<[u8; 5]> {
+    let mut pools = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = match pools.iter().position(|&(place, used)| used + 128 <= STUBS_LEN && jump(at, place + used).is_some()) {
+        Some(i) => i,
+        None => {
+            let place = near(at)?;
+            pools.push((place, 0));
+            pools.len() - 1
+        }
+    };
+    let (place, used) = &mut pools[slot];
+    let stub = *place + *used;
+    let body = make(stub)?;
+    let to_stub = jump(at, stub)?;
+    if *used + body.len() > STUBS_LEN {
+        return None;
+    }
+    // SAFETY: inside executable memory allocated for stubs, not yet reachable by any thread.
+    unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len()) };
+    *used += body.len().next_multiple_of(16);
+    Some(to_stub)
+}
+
 /// Replaces the `clzero` loop at `at`, whose 12 bytes are `code`: whether it did.
 ///
 /// No thread is ever inside the loop's other instructions (the emulation does the whole loop
@@ -168,26 +194,99 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
-    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
-        *stubs = near(at).map(|place| (place, 0));
+    if (at & 15) + 5 > 16 {
+        return false;
     }
-    let Some((place, used)) = stubs.as_mut() else {
+    let Some(to_stub) = write_stub(at, |stub| clzero_stub(at, stub, [x, y, z])) else {
         return false;
     };
-    let stub = *place + *used;
-    let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
+    // SAFETY: `at` is in mapped title code and `to_stub` jumps to the stub written above.
+    unsafe { patch(at, [a, b, c, d, e], to_stub) }
+}
+
+/// Whether immediate-form SSE4a `extrq` and `insertq` instructions (AMD-only, absent on Intel
+/// CPUs) are replaced on first fault by a jump to a register- and flag-preserving stub
+/// ([`sse4a_stub`]). On by default; `VICTORY_PATCH_SSE4A=0` emulates each time, as before.
+fn patches_sse4a() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_SSE4A").is_none_or(|v| v != "0"))
+}
+
+/// `movq gpr, xmm` (`to_gpr = true`) or `movq xmm, gpr` (`to_gpr = false`; zeroes bits 127:64).
+fn movq_xmm(gpr: u8, xmm: u8, to_gpr: bool) -> [u8; 5] {
+    let rex = 0x48 | ((xmm >> 3) << 2) | (gpr >> 3);
+    let op = if to_gpr { 0x7e } else { 0x6e };
+    let modrm = 0xc0 | ((xmm & 7) << 3) | (gpr & 7);
+    [0x66, rex, 0x0f, op, modrm]
+}
+
+/// Native stub for immediate-form SSE4a `extrq` / `insertq`, preserving all GPRs, other XMMs,
+/// and `RFLAGS`, and clearing bits 127:64 of the destination XMM (matching [`bit_field`]).
+fn sse4a_stub(at: usize, insn_len: usize, stub: usize, op: FieldOp, xmm: u8, field: Field) -> Option<Vec<u8>> {
+    let Field::Imm { len, idx } = field else {
+        return None;
+    };
+    let len_bits = match u32::from(len & 0x3f) {
+        0 => 64,
+        n => n,
+    };
+    let idx_bits = idx & 0x3f;
+    let ones = if len_bits >= 64 { u64::MAX } else { (1u64 << len_bits) - 1 };
+    let mut code = Vec::with_capacity(64);
+    match op {
+        FieldOp::Extract => {
+            code.extend([0x9c, 0x50, 0x51]); // pushfq; push rax; push rcx
+            code.extend(movq_xmm(0, xmm & 15, true)); // movq rax, xmm
+            if idx_bits > 0 {
+                code.extend([0x48, 0xc1, 0xe8, idx_bits]); // shr rax, idx_bits
+            }
+            if ones != u64::MAX {
+                code.extend([0x48, 0xb9]); // movabs rcx, ones
+                code.extend(ones.to_le_bytes());
+                code.extend([0x48, 0x21, 0xc8]); // and rax, rcx
+            }
+            code.extend(movq_xmm(0, xmm & 15, false)); // movq xmm, rax
+            code.extend([0x59, 0x58, 0x9d]); // pop rcx; pop rax; popfq
+        }
+        FieldOp::Insert { from } => {
+            let mask = ones << u32::from(idx_bits);
+            code.extend([0x9c, 0x50, 0x51, 0x52]); // pushfq; push rax; push rcx; push rdx
+            code.extend(movq_xmm(0, xmm & 15, true)); // movq rax, xmm
+            code.extend(movq_xmm(1, from & 15, true)); // movq rcx, from
+            code.extend([0x48, 0xba]); // movabs rdx, !mask
+            code.extend((!mask).to_le_bytes());
+            code.extend([0x48, 0x21, 0xd0]); // and rax, rdx
+            code.extend([0x48, 0xba]); // movabs rdx, ones
+            code.extend(ones.to_le_bytes());
+            code.extend([0x48, 0x21, 0xd1]); // and rcx, rdx
+            if idx_bits > 0 {
+                code.extend([0x48, 0xc1, 0xe1, idx_bits]); // shl rcx, idx_bits
+            }
+            code.extend([0x48, 0x09, 0xc8]); // or rax, rcx
+            code.extend(movq_xmm(0, xmm & 15, false)); // movq xmm, rax
+            code.extend([0x5a, 0x59, 0x58, 0x9d]); // pop rdx; pop rcx; pop rax; popfq
+        }
+    }
+    let end = stub + code.len();
+    code.extend(jump(end, at + insn_len)?);
+    Some(code)
+}
+
+/// Replaces an immediate-form SSE4a instruction at `at` (`code.len() >= 5`) with a `jmp rel32`
+/// to a native stub, leaving the trailing `code.len() - 5` bytes unreachable.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped.
+unsafe fn patch_sse4a(at: usize, code: &[u8], op: FieldOp, xmm: u8, field: Field) -> bool {
+    if code.len() < 5 || (at & 15) + 5 > 16 {
+        return false;
+    }
+    let was = [code[0], code[1], code[2], code[3], code[4]];
+    let Some(to_stub) = write_stub(at, |stub| sse4a_stub(at, code.len(), stub, op, xmm, field)) else {
         return false;
     };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
-        return false;
-    }
-    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
-    unsafe {
-        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
-        patch(at, [a, b, c, d, e], jump)
-    }
+    // SAFETY: `at` is in mapped title code and `to_stub` jumps to the stub written above.
+    unsafe { patch(at, was, to_stub) }
 }
 
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
@@ -668,7 +767,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() };
             set_register(ctx, reg, u64::from(cpu));
         }
-        Insn::Sse4a { op, xmm, field } => bit_field(ctx, op, xmm, field),
+        Insn::Sse4a { op, xmm, field } => {
+            bit_field(ctx, op, xmm, field);
+            // SAFETY: `rip` is in mapped title code and the stub matches `bit_field`.
+            if patches_sse4a()
+                && matches!(field, Field::Imm { .. })
+                && unsafe { patch_sse4a(rip, &code[..len], op, xmm, field) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
+        }
     }
     ctx.Rip += len as u64;
     CONTINUE_EXECUTION
@@ -1060,5 +1169,97 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    /// Immediate-form SSE4a `insertq` and `extrq` are patched in-place to native stubs that match
+    /// emulation bit-for-bit, zero bits 127:64, and preserve GPRs and RFLAGS.
+    #[test]
+    fn sse4a_immediate_becomes_native_stub() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // (encoded instruction, dst_lo, dst_hi, src_lo, expected_lo)
+        let cases: [(&[u8], u64, u64, u64, u64); 5] = [
+            // insertq xmm0, xmm1, 16, 16  (F2 0F 78 C1 10 10)
+            (
+                &[0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10],
+                0x1122_3344_5566_7788,
+                0xdead_beef_cafe_babe,
+                0xabcd_ef01_2345_9876,
+                decode::insertq(0x1122_3344_5566_7788, 0xabcd_ef01_2345_9876, 16, 16),
+            ),
+            // insertq xmm0, xmm1, 4, 60   (F2 0F 78 C1 04 3C)
+            (
+                &[0xf2, 0x0f, 0x78, 0xc1, 0x04, 0x3c],
+                0x0123_4567_89ab_cdef,
+                0xffff_ffff_ffff_ffff,
+                0x0000_0000_0000_01ff,
+                decode::insertq(0x0123_4567_89ab_cdef, 0x1ff, 4, 60),
+            ),
+            // insertq xmm0, xmm1, 0, 0 (len 0 => 64 bits)  (F2 0F 78 C1 00 00)
+            (
+                &[0xf2, 0x0f, 0x78, 0xc1, 0x00, 0x00],
+                0x1122_3344_5566_7788,
+                0xdead_beef_cafe_babe,
+                0x0123_4567_89ab_cdef,
+                decode::insertq(0x1122_3344_5566_7788, 0x0123_4567_89ab_cdef, 0, 0),
+            ),
+            // extrq xmm0, 8, 16           (66 0F 78 C0 08 10)
+            (
+                &[0x66, 0x0f, 0x78, 0xc0, 0x08, 0x10],
+                0x1234_5678_9abc_def0,
+                0xdead_beef_cafe_babe,
+                0,
+                decode::extrq(0x1234_5678_9abc_def0, 8, 16),
+            ),
+            // extrq xmm0, 16, 56 (len + idx > 64)  (66 0F 78 C0 10 38)
+            (
+                &[0x66, 0x0f, 0x78, 0xc0, 0x10, 0x38],
+                0xfe34_5678_9abc_def0,
+                0xdead_beef_cafe_babe,
+                0,
+                decode::extrq(0xfe34_5678_9abc_def0, 16, 56),
+            ),
+        ];
+        for (insn, dst_lo, dst_hi, src_lo, want_lo) in cases {
+            // SAFETY: executable page allocated and freed inside this test.
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                assert_ne!(page, 0);
+                // extern "system" fn(dst_ptr: *mut [u64; 2], src_lo: u64) -> u64
+                // rcx = dst_ptr, rdx = src_lo
+                // movdqu xmm0, [rcx]; movq xmm1, rdx; stc (CF=1); <insn at +16>;
+                // setc al; movzx eax, al; movdqu [rcx], xmm0; ret
+                let mut head: Vec<u8> = vec![
+                    0xf3, 0x0f, 0x6f, 0x01, // movdqu xmm0, [rcx]
+                    0x66, 0x48, 0x0f, 0x6e, 0xca, // movq xmm1, rdx
+                    0xf9, // stc (CF = 1; stub must preserve it)
+                ];
+                head.resize(16, 0x90);
+                let mut code = head;
+                code.extend_from_slice(insn);
+                code.extend_from_slice(&[
+                    0x0f, 0x92, 0xc0, // setc al
+                    0x0f, 0xb6, 0xc0, // movzx eax, al
+                    0xf3, 0x0f, 0x7f, 0x01, // movdqu [rcx], xmm0
+                    0xc3, // ret
+                ]);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                let mut context: CONTEXT = std::mem::zeroed();
+                context.Rip = (page + 16) as u64;
+                xmm_set(&mut context, 0, dst_lo, dst_hi);
+                xmm_set(&mut context, 1, src_lo, 0);
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                assert_eq!(context.Rip, (page + 16 + insn.len()) as u64);
+                assert_eq!(xmm_get(&context, 0), (want_lo, 0));
+                if patches_sse4a() {
+                    assert_eq!(*((page + 16) as *const u8), 0xe9, "patched to jmp rel32");
+                    let mut buf = [dst_lo, dst_hi];
+                    let run: extern "system" fn(*mut [u64; 2], u64) -> u64 = std::mem::transmute(page);
+                    let cf = run(&mut buf, src_lo);
+                    assert_eq!(cf, 1, "RFLAGS carry flag must be preserved");
+                    assert_eq!(buf, [want_lo, 0], "stub output matches emulation");
+                }
+                VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            }
+        }
     }
 }
