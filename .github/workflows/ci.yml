@@ -31,3 +31,15 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+
+  overflow-allocator:
+    # The allocator is platform-independent; keep its regression tests running
+    # even when the Windows-only D3D12 job is unavailable.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Overflow allocator tests
+        run: cargo test -p victory-gpu --lib descriptor::overflow::tests --locked
