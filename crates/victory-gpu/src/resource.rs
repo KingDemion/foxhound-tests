@@ -1925,7 +1925,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // bench (RTX 4070 SUPER, 12 GB) frame times stayed as they were.
             if credited && used + REAL_MARGIN > budget {
                 let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
-                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                let on = room_real();
                 if n == 1 || n.is_multiple_of(20_000) {
                     tracing::info!(
                         times = n,
@@ -1946,9 +1946,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+/// Whether `VICTORY_ROOM_REAL` is enabled (on by default; `=0` disables it).
+#[cfg(windows)]
+fn room_real() -> bool {
+    crate::toggled!("VICTORY_ROOM_REAL")
+}
+
 /// How near its budget the card's memory in use may come before
 /// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const REAL_MARGIN: u64 = 256 << 20;
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
@@ -2397,12 +2403,14 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
-        }
+        Some([budget, used, ..]) if keep => sweep_budget(
+            budget,
+            used,
+            crate::pool::texture_room(),
+            crate::shadow::card_room_kept() + targets_room_kept(),
+            room_line(budget),
+            room_real(),
+        ),
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
@@ -2439,6 +2447,7 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    let local_only = most != u64::MAX;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -2458,7 +2467,8 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                (!local_only || !in_pc_heap(&host.texture))
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2533,8 +2543,8 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     if budget == 0 {
         return;
     }
-    let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
-    let room = back_room(room_line(budget), used);
+    let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    let room = back_room_with_real(room_line(budget), credited, budget, used, room_real());
     if room == 0 {
         return;
     }
@@ -2563,6 +2573,9 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         };
         if !in_pc_heap(&host.texture) {
             return false;
+        }
+        if !fits_promotion(bytes, host.bytes, room) {
+            return true;
         }
         let idle = used != 0
             && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
@@ -2613,6 +2626,49 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
 fn back_room(line: u64, used: u64) -> u64 {
     const MOST: u64 = 64 << 20;
     line.saturating_sub(used).min(MOST)
+}
+
+/// [`back_room`] bounded by the real VRAM headroom (`budget - REAL_MARGIN - real_used`)
+/// when `VICTORY_ROOM_REAL` is on, so `back_to_card` does not evict PC-heap textures
+/// while [`room`] is refusing VRAM allocations due to fragmented texture blocks.
+#[cfg(any(windows, test))]
+fn back_room_with_real(line: u64, credited_used: u64, budget: u64, real_used: u64, real: bool) -> u64 {
+    let room = back_room(line, credited_used);
+    if !real {
+        return room;
+    }
+    let real_room = budget.saturating_sub(REAL_MARGIN).saturating_sub(real_used);
+    room.min(real_room)
+}
+
+/// Whether a PC-heap copy of `next` bytes fits within the remaining promotion
+/// allowance (`room - used`) without overshooting the pass budget.
+#[cfg(any(windows, test))]
+fn fits_promotion(used: u64, next: u64, room: u64) -> bool {
+    next <= room.saturating_sub(used)
+}
+
+/// Effective `(idle_ms, most)` for [`let_go_idle`]: takes the stricter of the
+/// credited VRAM pressure (`used - free_in_blocks + kept` against `line`) and,
+/// when `real` (`VICTORY_ROOM_REAL`) is on, the adapter's real `used` against
+/// `budget - REAL_MARGIN` so fragmented free space inside texture blocks cannot
+/// stall eviction while real VRAM usage is at or past the budget.
+#[cfg(any(windows, test))]
+fn sweep_budget(budget: u64, used: u64, free_in_blocks: u64, kept: u64, line: u64, real: bool) -> (u64, u64) {
+    let credited = used.saturating_sub(free_in_blocks).saturating_add(kept);
+    let (c_idle, c_most) = crate::host::vram_keep_below(budget, credited, line);
+    if !real || budget == 0 {
+        return (c_idle, c_most);
+    }
+    let real_line = budget.saturating_sub(REAL_MARGIN);
+    let (r_idle, r_most) = crate::host::vram_keep_below(budget, used, real_line);
+    if r_idle < c_idle {
+        (r_idle, r_most)
+    } else if r_idle == c_idle {
+        (c_idle, c_most.max(r_most))
+    } else {
+        (c_idle, c_most)
+    }
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -5375,6 +5431,69 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(back_room(line, line + MIB), 0);
         // Less than the cap left: only what is left.
         assert_eq!(back_room(line, line - 32 * MIB), 32 * MIB);
+    }
+
+    /// With `VICTORY_ROOM_REAL` on, promotion stops when real VRAM is within
+    /// `REAL_MARGIN` of the budget even if fragmented texture blocks make the
+    /// credited usage look comfortably below `line`.
+    #[test]
+    fn promotion_room_stops_when_real_vram_at_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6_843 * MIB;
+        let line = line_for(budget);
+        let free_in_blocks = 1_500 * MIB;
+        let real_used = budget - 100 * MIB;
+        let credited = real_used - free_in_blocks;
+        assert!(credited < line);
+        // Without `real`, credited usage opens a 64 MiB promotion window.
+        assert_eq!(back_room_with_real(line, credited, budget, real_used, false), 64 * MIB);
+        // With `real`, real_used + REAL_MARGIN > budget so promotion stops.
+        assert_eq!(back_room_with_real(line, credited, budget, real_used, true), 0);
+        // Partial real headroom caps promotion to what actually fits.
+        let tight_used = budget - REAL_MARGIN - 20 * MIB;
+        assert_eq!(back_room_with_real(line, tight_used - free_in_blocks, budget, tight_used, true), 20 * MIB);
+        // Plenty of real headroom falls back to `back_room`.
+        let roomy_used = budget - 1_000 * MIB;
+        assert_eq!(
+            back_room_with_real(line, roomy_used - 200 * MIB, budget, roomy_used, true),
+            back_room(line, roomy_used - 200 * MIB)
+        );
+        // Oversized candidate is skipped so the pass does not exceed its remaining allowance.
+        assert!(!fits_promotion(0, 32 * MIB, 20 * MIB));
+        assert!(fits_promotion(0, 20 * MIB, 20 * MIB));
+        assert!(!fits_promotion(12 * MIB, 16 * MIB, 20 * MIB));
+        assert!(fits_promotion(12 * MIB, 8 * MIB, 20 * MIB));
+    }
+
+    /// With `VICTORY_ROOM_REAL` on, `let_go_idle` still evicts when real VRAM
+    /// reaches or exceeds `budget - REAL_MARGIN`, even when fragmented free
+    /// space inside texture blocks makes credited usage look below `line`.
+    #[test]
+    fn sweep_budget_evicts_when_real_vram_exceeds_budget_despite_fragmented_blocks() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6_843 * MIB;
+        let line = line_for(budget);
+        let free_in_blocks = 1_500 * MIB;
+
+        // Plenty of headroom: neither credited nor real triggers eviction.
+        assert_eq!(sweep_budget(budget, 5_000 * MIB, free_in_blocks, 0, line, true), (600_000, u64::MAX));
+
+        // Real VRAM within REAL_MARGIN of budget while credited is well below line.
+        let at_budget = 6_750 * MIB;
+        assert_eq!(sweep_budget(budget, at_budget, free_in_blocks, 0, line, false), (600_000, u64::MAX));
+        let (idle_ms, most) = sweep_budget(budget, at_budget, free_in_blocks, 0, line, true);
+        assert_eq!(idle_ms, 5_000);
+        assert!(most > 0 && most < u64::MAX);
+
+        // Real VRAM well past budget (> real_line + 5%): aggressive 1.5 s eviction.
+        let over_budget = 7_100 * MIB;
+        let (idle_ms, most) = sweep_budget(budget, over_budget, free_in_blocks, 0, line, true);
+        assert_eq!(idle_ms, 1_500);
+        assert!(most > 0 && most < u64::MAX);
+
+        // When credited pressure is stricter (e.g. render-target reserve kept), keep it.
+        let (idle_ms, _) = sweep_budget(budget, 5_800 * MIB, 0, 1_000 * MIB, line, true);
+        assert_eq!(idle_ms, 1_500);
     }
 
     /// The room kept for render targets goes once the world's targets are
